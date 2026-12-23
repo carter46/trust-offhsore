@@ -22,6 +22,7 @@ if ($adminIsSuper) {
         $siteShutdownActive = false;
     }
 }
+$accountUrl = $adminIsSuper ? '/admin/admins.php' : '/admin/profile.php';
 $headerFlashError = (string) ($_SESSION['flash_error'] ?? '');
 unset($_SESSION['flash_error']);
 ?>
@@ -87,7 +88,7 @@ unset($_SESSION['flash_error']);
                     </div>
                 </div>
                 <div class="flex items-center space-x-4">
-                    <a href="/admin/profile.php" class="hidden md:flex text-sm hover:text-gray-200 items-center <?php echo $currentPage === 'profile.php' ? 'text-gray-200' : ''; ?>">
+                    <a href="<?php echo $accountUrl; ?>" title="My account" class="hidden md:flex text-sm hover:text-gray-200 items-center <?php echo $currentPage === 'profile.php' ? 'text-gray-200' : ''; ?>">
                         <span class="material-icons-outlined mr-1">account_circle</span>
                         <span><?php echo htmlspecialchars($_SESSION['admin_username'] ?? 'Admin'); ?></span>
                     </a>
@@ -109,7 +110,7 @@ unset($_SESSION['flash_error']);
                 <img src="<?php echo htmlspecialchars(getLogo('dark')); ?>" alt="<?php echo htmlspecialchars(getSetting('company_name', 'FedEx')); ?>" class="h-8 w-auto">
             </a>
             <div class="flex items-center gap-4">
-                <a class="flex items-center hover:text-gray-200" href="/admin/profile.php">
+                <a class="flex items-center hover:text-gray-200" href="<?php echo $accountUrl; ?>">
                     <span class="material-icons-outlined">account_circle</span>
                 </a>
                 <button class="hover:text-gray-200" onclick="toggleMobileMenu()">
@@ -152,8 +153,8 @@ unset($_SESSION['flash_error']);
             </li>
             <?php endif; ?>
             <li class="border-b border-gray-200 dark:border-gray-700">
-                <a href="/admin/profile.php" class="w-full px-4 py-4 flex items-center text-left text-[15px] text-gray-700 dark:text-gray-200 <?php echo $currentPage === 'profile.php' ? 'bg-primary/10 text-primary dark:text-purple-300' : ''; ?>">
-                    <span>Profile</span>
+                <a href="<?php echo $accountUrl; ?>" class="w-full px-4 py-4 flex items-center text-left text-[15px] text-gray-700 dark:text-gray-200 <?php echo $currentPage === 'profile.php' ? 'bg-primary/10 text-primary dark:text-purple-300' : ''; ?>">
+                    <span><?php echo $adminIsSuper ? 'My account' : 'Profile'; ?></span>
                 </a>
             </li>
             <li class="border-b border-gray-200 dark:border-gray-700">

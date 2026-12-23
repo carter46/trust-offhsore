@@ -1,6 +1,6 @@
 <?php
 /**
- * Super administrators manage admin accounts here.
+ * Super administrators manage admin accounts here, including their own.
  * Super admins keep password access while 7th Trade Hub has the site offline;
  * regular admins are the ones Hub Auto Login signs in.
  */
@@ -18,7 +18,7 @@ function adminsFlash(string $type, string $message): void
 
 function adminsFind(mysqli $conn, int $id): ?array
 {
-    $stmt = $conn->prepare('SELECT id, username, email, is_super_admin FROM admin_users WHERE id = ? LIMIT 1');
+    $stmt = $conn->prepare('SELECT id, username, email, password_hash, is_super_admin FROM admin_users WHERE id = ? LIMIT 1');
     if (!$stmt) {
         return null;
     }
@@ -36,6 +36,38 @@ function adminsSuperCount(mysqli $conn): int
     return (int) ($row['total'] ?? 0);
 }
 
+function adminsTaken(mysqli $conn, string $username, string $email, int $exceptId): bool
+{
+    $stmt = $conn->prepare("SELECT id FROM admin_users WHERE id <> ? AND (username = ? OR (email IS NOT NULL AND email != '' AND LOWER(email) = ?)) LIMIT 1");
+    $stmt->bind_param('iss', $exceptId, $username, $email);
+    $stmt->execute();
+    $row = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    return (bool) $row;
+}
+
+function adminsValidateIdentity(string $username, string $email): ?string
+{
+    if (!preg_match('/^[A-Za-z0-9_.-]{3,50}$/', $username)) {
+        return 'Username must be 3-50 characters: letters, numbers, dot, dash or underscore.';
+    }
+    if ($email === '' || strlen($email) > 100 || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        return 'Enter a valid email address (Hub Auto Login matches on this email).';
+    }
+    return null;
+}
+
+function adminsValidatePassword(string $password, string $confirm): ?string
+{
+    if (strlen($password) < 8 || strlen($password) > 255) {
+        return 'Password must be at least 8 characters long.';
+    }
+    if (!hash_equals($password, $confirm)) {
+        return 'Passwords do not match.';
+    }
+    return null;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!csrfValid()) {
         adminsFlash('error', 'Your session expired. Reload the page and try again.');
@@ -47,84 +79,85 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $username = trim((string) ($_POST['username'] ?? ''));
         $email = strtolower(trim((string) ($_POST['email'] ?? '')));
         $password = (string) ($_POST['password'] ?? '');
-        $confirm = (string) ($_POST['password_confirm'] ?? '');
+        $makeSuper = ($_POST['role'] ?? '') === 'super_admin' ? 1 : 0;
 
-        if (!preg_match('/^[A-Za-z0-9_.-]{3,50}$/', $username)) {
-            adminsFlash('error', 'Username must be 3-50 characters: letters, numbers, dot, dash or underscore.');
+        $problem = adminsValidateIdentity($username, $email) ?? adminsValidatePassword($password, (string) ($_POST['password_confirm'] ?? ''));
+        if ($problem !== null) {
+            adminsFlash('error', $problem);
         }
-        if ($email === '' || strlen($email) > 100 || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            adminsFlash('error', 'Enter a valid email address (Hub Auto Login matches on this email).');
-        }
-        if (strlen($password) < 8 || strlen($password) > 255) {
-            adminsFlash('error', 'Password must be at least 8 characters long.');
-        }
-        if (!hash_equals($password, $confirm)) {
-            adminsFlash('error', 'Passwords do not match.');
-        }
-
-        $stmt = $conn->prepare("SELECT id FROM admin_users WHERE username = ? OR (email IS NOT NULL AND email != '' AND LOWER(email) = ?) LIMIT 1");
-        $stmt->bind_param('ss', $username, $email);
-        $stmt->execute();
-        $exists = $stmt->get_result()->fetch_assoc();
-        $stmt->close();
-        if ($exists) {
+        if (adminsTaken($conn, $username, $email, 0)) {
             adminsFlash('error', 'An admin with that username or email already exists.');
         }
 
         $hash = password_hash($password, PASSWORD_DEFAULT);
-        $stmt = $conn->prepare('INSERT INTO admin_users (username, password_hash, email, is_super_admin) VALUES (?, ?, ?, 0)');
-        $stmt->bind_param('sss', $username, $hash, $email);
+        $stmt = $conn->prepare('INSERT INTO admin_users (username, password_hash, email, is_super_admin) VALUES (?, ?, ?, ?)');
+        $stmt->bind_param('sssi', $username, $hash, $email, $makeSuper);
         $ok = $stmt->execute();
         $stmt->close();
         if (!$ok) {
             adminsFlash('error', 'Could not create the admin account.');
         }
-        writeAppLog('settings', 'Admin account created', ['by' => $currentAdminId, 'username' => $username]);
-        adminsFlash('success', 'Admin "' . $username . '" created.');
+        writeAppLog('settings', 'Admin account created', ['by' => $currentAdminId, 'username' => $username, 'super' => $makeSuper]);
+        adminsFlash('success', ($makeSuper ? 'Super admin' : 'Admin') . ' "' . $username . '" created.');
     }
 
     $target = $targetId > 0 ? adminsFind($conn, $targetId) : null;
     if (!$target) {
         adminsFlash('error', 'Admin account not found.');
     }
+    $isSelf = $targetId === $currentAdminId;
+    $targetIsSuper = !empty($target['is_super_admin']);
 
-    if ($action === 'grant_super') {
-        $stmt = $conn->prepare('UPDATE admin_users SET is_super_admin = 1 WHERE id = ?');
-        $stmt->bind_param('i', $targetId);
-        $stmt->execute();
-        $stmt->close();
-        writeAppLog('settings', 'Super admin granted', ['by' => $currentAdminId, 'admin_id' => $targetId]);
-        adminsFlash('success', '"' . $target['username'] . '" is now a super administrator.');
-    }
+    if ($action === 'edit') {
+        $username = trim((string) ($_POST['username'] ?? ''));
+        $email = strtolower(trim((string) ($_POST['email'] ?? '')));
+        $makeSuper = ($_POST['role'] ?? '') === 'super_admin';
 
-    if ($action === 'revoke_super') {
-        if (empty($target['is_super_admin'])) {
-            adminsFlash('error', 'That admin is not a super administrator.');
+        $problem = adminsValidateIdentity($username, $email);
+        if ($problem !== null) {
+            adminsFlash('error', $problem);
         }
-        if (adminsSuperCount($conn) <= 1) {
+        if (adminsTaken($conn, $username, $email, $targetId)) {
+            adminsFlash('error', 'Another admin already uses that username or email.');
+        }
+        if ($targetIsSuper && !$makeSuper && adminsSuperCount($conn) <= 1) {
             adminsFlash('error', 'There must always be at least one super administrator.');
         }
-        $stmt = $conn->prepare('UPDATE admin_users SET is_super_admin = 0 WHERE id = ?');
-        $stmt->bind_param('i', $targetId);
-        $stmt->execute();
+
+        $previousEmail = strtolower(trim((string) $target['email']));
+        $superFlag = $makeSuper ? 1 : 0;
+        $stmt = $conn->prepare('UPDATE admin_users SET username = ?, email = ?, is_super_admin = ? WHERE id = ?');
+        $stmt->bind_param('ssii', $username, $email, $superFlag, $targetId);
+        $ok = $stmt->execute();
         $stmt->close();
-        writeAppLog('settings', 'Super admin revoked', ['by' => $currentAdminId, 'admin_id' => $targetId]);
-        if ($targetId === $currentAdminId) {
-            $_SESSION['admin_is_super'] = false;
-            $_SESSION['flash_error'] = 'You are no longer a super administrator.';
-            header('Location: /admin/dashboard.php');
-            exit;
+        if (!$ok) {
+            adminsFlash('error', 'Could not save the changes.');
         }
-        adminsFlash('success', '"' . $target['username'] . '" is now a regular admin.');
+        writeAppLog('settings', 'Admin account edited', ['by' => $currentAdminId, 'admin_id' => $targetId, 'super' => $superFlag]);
+
+        if ($previousEmail !== $email) {
+            seventhTradeHubMaybeSyncOwnedAdminCredentials($targetId, $previousEmail, $email, '');
+        }
+        if ($isSelf) {
+            $_SESSION['admin_username'] = $username;
+            if (!$makeSuper) {
+                $_SESSION['admin_is_super'] = false;
+                $_SESSION['flash_error'] = 'Your account is now a regular admin, so you can no longer manage admins.';
+                header('Location: /admin/dashboard.php');
+                exit;
+            }
+        }
+        adminsFlash('success', 'Saved changes for "' . $username . '".');
     }
 
     if ($action === 'set_password') {
         $password = (string) ($_POST['password'] ?? '');
-        if (strlen($password) < 8 || strlen($password) > 255) {
-            adminsFlash('error', 'Password must be at least 8 characters long.');
+        $problem = adminsValidatePassword($password, (string) ($_POST['password_confirm'] ?? ''));
+        if ($problem !== null) {
+            adminsFlash('error', $problem);
         }
-        if (!empty($target['is_super_admin']) && $targetId !== $currentAdminId) {
-            adminsFlash('error', 'Super administrators change their own password from Profile.');
+        if ($isSelf && !password_verify((string) ($_POST['current_password'] ?? ''), (string) $target['password_hash'])) {
+            adminsFlash('error', 'Your current password is incorrect.');
         }
         $hash = password_hash($password, PASSWORD_DEFAULT);
         $stmt = $conn->prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?');
@@ -134,17 +167,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!$ok) {
             adminsFlash('error', 'Could not save the new password.');
         }
-        writeAppLog('settings', 'Admin password set by super admin', ['by' => $currentAdminId, 'admin_id' => $targetId]);
+        writeAppLog('settings', 'Admin password changed from Admins page', ['by' => $currentAdminId, 'admin_id' => $targetId]);
         seventhTradeHubMaybeSyncOwnedAdminCredentials($targetId, '', '', $password);
-        adminsFlash('success', 'Password updated for "' . $target['username'] . '".');
+        adminsFlash('success', $isSelf ? 'Your password has been changed.' : 'Password updated for "' . $target['username'] . '".');
     }
 
     if ($action === 'delete') {
-        if ($targetId === $currentAdminId) {
+        if ($isSelf) {
             adminsFlash('error', 'You cannot delete your own account.');
         }
-        if (!empty($target['is_super_admin'])) {
-            adminsFlash('error', 'Revoke super administrator access before deleting this account.');
+        if ($targetIsSuper) {
+            adminsFlash('error', 'Change this account to a regular admin before deleting it.');
         }
         $stmt = $conn->prepare('DELETE FROM admin_users WHERE id = ? AND is_super_admin = 0');
         $stmt->bind_param('i', $targetId);
@@ -176,122 +209,340 @@ $hubAdminEmail = strtolower(trim((string) ($hubIntegration['expected_admin_email
 
 include __DIR__ . '/includes/admin-header.php';
 
-$inputClass = 'w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-background-dark text-gray-800 dark:text-white focus:ring-2 focus:ring-primary';
+$inputClass = 'w-full px-4 py-2.5 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-background-dark text-gray-800 dark:text-white focus:ring-2 focus:ring-primary focus:border-primary';
+$labelClass = 'block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5';
 ?>
-<div class="mb-8">
-    <h1 class="text-3xl font-light text-gray-800 dark:text-white mb-2">Admins</h1>
-    <p class="text-gray-600 dark:text-gray-400">Super administrators manage admin accounts and keep access while 7th Trade Hub has the site offline. Regular admins are signed in by Hub Auto Login (matched by email).</p>
+<div class="mb-8 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+    <div>
+        <h1 class="text-3xl font-light text-gray-800 dark:text-white mb-2">Admins</h1>
+        <p class="text-gray-600 dark:text-gray-400 max-w-2xl">Super administrators manage every admin account here, including their own, and keep access while 7th Trade Hub has the site offline. Regular admins are signed in by Hub Auto Login (matched by email).</p>
+    </div>
+    <button type="button" data-modal-open="addAdminModal" class="inline-flex items-center justify-center gap-2 bg-primary hover:bg-primary-dark text-white font-semibold py-2.5 px-5 rounded-lg transition-colors">
+        <span class="material-icons-outlined text-[20px]">person_add</span> Add admin
+    </button>
 </div>
 
 <?php if ($success): ?>
-    <div class="bg-green-100 dark:bg-green-900 text-green-700 dark:text-green-200 px-4 py-3 rounded mb-6"><?php echo htmlspecialchars($success); ?></div>
+    <div class="flex items-center gap-2 bg-green-50 border border-green-200 text-green-800 px-4 py-3 rounded-lg mb-6">
+        <span class="material-icons-outlined text-[20px]">check_circle</span> <?php echo htmlspecialchars($success); ?>
+    </div>
 <?php endif; ?>
 <?php if ($error): ?>
-    <div class="bg-red-100 dark:bg-red-900 text-red-700 dark:text-red-200 px-4 py-3 rounded mb-6"><?php echo htmlspecialchars($error); ?></div>
+    <div class="flex items-center gap-2 bg-red-50 border border-red-200 text-red-800 px-4 py-3 rounded-lg mb-6">
+        <span class="material-icons-outlined text-[20px]">error_outline</span> <?php echo htmlspecialchars($error); ?>
+    </div>
 <?php endif; ?>
 
-<div class="bg-white dark:bg-surface-dark rounded-lg shadow mb-6 overflow-x-auto">
-    <table class="min-w-full text-sm">
-        <thead class="bg-gray-50 dark:bg-gray-800 text-left text-gray-600 dark:text-gray-300">
-            <tr>
-                <th class="px-4 py-3">Username</th>
-                <th class="px-4 py-3">Email</th>
-                <th class="px-4 py-3">Role</th>
-                <th class="px-4 py-3">Last login</th>
-                <th class="px-4 py-3">Actions</th>
-            </tr>
-        </thead>
-        <tbody class="divide-y divide-gray-200 dark:divide-gray-700">
-        <?php foreach ($admins as $row):
-            $rowId = (int) $row['id'];
-            $rowSuper = !empty($row['is_super_admin']);
-            $isHubAdmin = $hubAdminEmail !== '' && strtolower((string) $row['email']) === $hubAdminEmail;
-        ?>
-            <tr class="text-gray-800 dark:text-gray-200 align-top">
-                <td class="px-4 py-3 font-medium">
-                    <?php echo htmlspecialchars($row['username']); ?>
-                    <?php if ($rowId === $currentAdminId): ?><span class="text-xs text-gray-500">(you)</span><?php endif; ?>
-                </td>
-                <td class="px-4 py-3">
-                    <?php echo htmlspecialchars((string) $row['email']); ?>
-                    <?php if ($isHubAdmin): ?><span class="ml-1 inline-block rounded bg-blue-100 px-2 py-0.5 text-xs text-blue-800">Hub admin</span><?php endif; ?>
-                </td>
-                <td class="px-4 py-3">
+<div class="bg-white dark:bg-surface-dark rounded-xl shadow">
+    <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100 dark:border-gray-700">
+        <h2 class="text-lg font-semibold text-gray-800 dark:text-white">Administrators (<?php echo count($admins); ?>)</h2>
+        <span class="text-xs text-gray-500"><?php echo $superCount; ?> super admin<?php echo $superCount === 1 ? '' : 's'; ?></span>
+    </div>
+    <ul class="divide-y divide-gray-100 dark:divide-gray-700">
+    <?php foreach ($admins as $row):
+        $rowId = (int) $row['id'];
+        $rowSuper = !empty($row['is_super_admin']);
+        $rowSelf = $rowId === $currentAdminId;
+        $rowEmail = (string) $row['email'];
+        $isHubAdmin = $hubAdminEmail !== '' && strtolower($rowEmail) === $hubAdminEmail;
+        $canDelete = !$rowSelf && !$rowSuper;
+        $rowData = htmlspecialchars(json_encode([
+            'id' => $rowId,
+            'username' => (string) $row['username'],
+            'email' => $rowEmail,
+            'super' => $rowSuper,
+            'self' => $rowSelf,
+            'lastSuper' => $rowSuper && $superCount <= 1,
+        ]), ENT_QUOTES, 'UTF-8');
+        $initial = strtoupper(substr((string) $row['username'], 0, 1));
+    ?>
+        <li class="flex items-center gap-4 px-6 py-4">
+            <div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full <?php echo $rowSuper ? 'bg-amber-100 text-amber-700' : 'bg-primary/10 text-primary'; ?> font-semibold">
+                <?php echo htmlspecialchars($initial); ?>
+            </div>
+            <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-semibold text-gray-800 dark:text-white"><?php echo htmlspecialchars($row['username']); ?></span>
                     <?php if ($rowSuper): ?>
-                        <span class="inline-block rounded bg-purple-100 px-2 py-0.5 text-xs font-semibold text-purple-800">Super admin</span>
+                        <span class="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-800"><span class="material-icons-outlined text-[14px]">workspace_premium</span> Super admin</span>
                     <?php else: ?>
-                        <span class="inline-block rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-700">Admin</span>
+                        <span class="rounded-full bg-gray-100 px-2.5 py-0.5 text-xs font-medium text-gray-700">Admin</span>
                     <?php endif; ?>
-                </td>
-                <td class="px-4 py-3 text-gray-500"><?php echo $row['last_login'] ? htmlspecialchars(formatDateTime($row['last_login'])) : 'Never'; ?></td>
-                <td class="px-4 py-3">
-                    <div class="flex flex-wrap gap-2">
-                        <?php if ($rowSuper): ?>
-                            <?php if ($superCount > 1): ?>
-                            <form method="POST" onsubmit="return confirm('Make this account a regular admin?');">
-                                <?php echo csrfField(); ?>
-                                <input type="hidden" name="action" value="revoke_super">
-                                <input type="hidden" name="admin_id" value="<?php echo $rowId; ?>">
-                                <button class="rounded border border-gray-300 px-3 py-1 text-xs hover:bg-gray-50">Revoke super</button>
-                            </form>
-                            <?php endif; ?>
-                        <?php else: ?>
-                            <form method="POST" onsubmit="return confirm('Give this account super administrator access?');">
-                                <?php echo csrfField(); ?>
-                                <input type="hidden" name="action" value="grant_super">
-                                <input type="hidden" name="admin_id" value="<?php echo $rowId; ?>">
-                                <button class="rounded border border-gray-300 px-3 py-1 text-xs hover:bg-gray-50">Make super</button>
-                            </form>
-                            <form method="POST" class="flex gap-1">
-                                <?php echo csrfField(); ?>
-                                <input type="hidden" name="action" value="set_password">
-                                <input type="hidden" name="admin_id" value="<?php echo $rowId; ?>">
-                                <input type="password" name="password" minlength="8" required placeholder="New password" class="w-36 rounded border border-gray-300 px-2 py-1 text-xs">
-                                <button class="rounded border border-gray-300 px-3 py-1 text-xs hover:bg-gray-50">Set</button>
-                            </form>
-                            <?php if ($rowId !== $currentAdminId): ?>
-                            <form method="POST" onsubmit="return confirm('Delete this admin account?');">
-                                <?php echo csrfField(); ?>
-                                <input type="hidden" name="action" value="delete">
-                                <input type="hidden" name="admin_id" value="<?php echo $rowId; ?>">
-                                <button class="rounded border border-red-300 px-3 py-1 text-xs text-red-700 hover:bg-red-50">Delete</button>
-                            </form>
-                            <?php endif; ?>
-                        <?php endif; ?>
-                    </div>
-                </td>
-            </tr>
-        <?php endforeach; ?>
-        </tbody>
-    </table>
+                    <?php if ($rowSelf): ?>
+                        <span class="rounded-full bg-primary px-2.5 py-0.5 text-xs font-semibold text-white">You</span>
+                    <?php endif; ?>
+                    <?php if ($isHubAdmin): ?>
+                        <span class="rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-medium text-blue-800">Hub admin</span>
+                    <?php endif; ?>
+                </div>
+                <div class="mt-0.5 truncate text-sm text-gray-600 dark:text-gray-400"><?php echo $rowEmail !== '' ? htmlspecialchars($rowEmail) : '<span class="italic">No email</span>'; ?></div>
+                <div class="mt-0.5 text-xs text-gray-400">
+                    Added <?php echo htmlspecialchars(formatDate($row['created_at'], 'M j, Y')); ?>
+                    · Last login <?php echo $row['last_login'] ? htmlspecialchars(formatDateTime($row['last_login'], 'M j, Y g:i A')) : 'never'; ?>
+                </div>
+            </div>
+            <div class="relative" data-menu>
+                <button type="button" data-menu-toggle aria-haspopup="true" aria-expanded="false" title="Actions"
+                        class="flex h-9 w-9 items-center justify-center rounded-full text-gray-500 hover:bg-gray-100 hover:text-gray-800 dark:hover:bg-gray-700">
+                    <span class="material-icons-outlined">more_vert</span>
+                </button>
+                <div data-menu-panel class="absolute right-0 z-30 mt-1 hidden w-52 overflow-hidden rounded-lg border border-gray-100 bg-white py-1 shadow-lg dark:border-gray-700 dark:bg-surface-dark">
+                    <button type="button" data-action="edit" data-admin="<?php echo $rowData; ?>" class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-gray-700 hover:bg-gray-50 dark:text-gray-200 dark:hover:bg-gray-700">
+                        <span class="material-icons-outlined text-[18px]">edit</span> Edit
+                    </button>
+                    <button type="button" data-action="password" data-admin="<?php echo $rowData; ?>" class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-gray-700 hover:bg-gray-50 dark:text-gray-200 dark:hover:bg-gray-700">
+                        <span class="material-icons-outlined text-[18px]">lock_reset</span> <?php echo $rowSelf ? 'Change my password' : 'Set new password'; ?>
+                    </button>
+                    <?php if ($canDelete): ?>
+                    <div class="my-1 border-t border-gray-100 dark:border-gray-700"></div>
+                    <button type="button" data-action="delete" data-admin="<?php echo $rowData; ?>" class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-red-600 hover:bg-red-50">
+                        <span class="material-icons-outlined text-[18px]">delete</span> Delete
+                    </button>
+                    <?php endif; ?>
+                </div>
+            </div>
+        </li>
+    <?php endforeach; ?>
+    </ul>
 </div>
 
-<div class="bg-white dark:bg-surface-dark rounded-lg shadow p-6">
-    <h2 class="text-xl font-bold text-gray-800 dark:text-white mb-1">Add admin</h2>
-    <p class="text-sm text-gray-500 mb-4">New accounts are regular admins. Use the same email as the admin email on 7th Trade Hub so Hub Auto Login can sign this account in.</p>
-    <form method="POST" class="grid gap-4 md:grid-cols-2">
-        <?php echo csrfField(); ?>
-        <input type="hidden" name="action" value="add">
-        <div>
-            <label class="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-2" for="username">Username</label>
-            <input type="text" id="username" name="username" required maxlength="50" class="<?php echo $inputClass; ?>">
+<!-- Add admin -->
+<div id="addAdminModal" data-modal class="fixed inset-0 z-[1000] hidden items-center justify-center bg-black/50 p-4">
+    <div class="w-full max-w-lg rounded-xl bg-white shadow-2xl dark:bg-surface-dark">
+        <div class="flex items-center justify-between border-b border-gray-100 px-6 py-4 dark:border-gray-700">
+            <h3 class="flex items-center gap-2 text-lg font-semibold text-gray-800 dark:text-white"><span class="material-icons-outlined">person_add</span> Add admin</h3>
+            <button type="button" data-modal-close class="rounded-full p-1 text-gray-500 hover:bg-gray-100"><span class="material-icons-outlined">close</span></button>
         </div>
-        <div>
-            <label class="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-2" for="email">Email</label>
-            <input type="email" id="email" name="email" required maxlength="100" class="<?php echo $inputClass; ?>">
-        </div>
-        <div>
-            <label class="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-2" for="password">Password</label>
-            <input type="password" id="password" name="password" required minlength="8" class="<?php echo $inputClass; ?>">
-        </div>
-        <div>
-            <label class="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-2" for="password_confirm">Confirm password</label>
-            <input type="password" id="password_confirm" name="password_confirm" required minlength="8" class="<?php echo $inputClass; ?>">
-        </div>
-        <div class="md:col-span-2">
-            <button type="submit" class="bg-primary hover:bg-primary-dark text-white font-bold py-3 px-8 rounded uppercase tracking-wide transition-colors">Add admin</button>
-        </div>
-    </form>
+        <form method="POST" class="space-y-4 px-6 py-5" autocomplete="off">
+            <?php echo csrfField(); ?>
+            <input type="hidden" name="action" value="add">
+            <div class="grid gap-4 sm:grid-cols-2">
+                <div>
+                    <label class="<?php echo $labelClass; ?>" for="add_username">Username</label>
+                    <input type="text" id="add_username" name="username" required maxlength="50" class="<?php echo $inputClass; ?>">
+                </div>
+                <div>
+                    <label class="<?php echo $labelClass; ?>" for="add_email">Email</label>
+                    <input type="email" id="add_email" name="email" required maxlength="100" class="<?php echo $inputClass; ?>">
+                </div>
+            </div>
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="add_role">Role</label>
+                <select id="add_role" name="role" class="<?php echo $inputClass; ?>">
+                    <option value="admin">Admin</option>
+                    <option value="super_admin">Super admin</option>
+                </select>
+                <p class="mt-1 text-xs text-gray-500">Use a regular admin with the same email as on 7th Trade Hub for Hub Auto Login.</p>
+            </div>
+            <div class="grid gap-4 sm:grid-cols-2">
+                <div>
+                    <label class="<?php echo $labelClass; ?>" for="add_password">Password</label>
+                    <input type="password" id="add_password" name="password" required minlength="8" autocomplete="new-password" class="<?php echo $inputClass; ?>">
+                </div>
+                <div>
+                    <label class="<?php echo $labelClass; ?>" for="add_password_confirm">Confirm password</label>
+                    <input type="password" id="add_password_confirm" name="password_confirm" required minlength="8" autocomplete="new-password" class="<?php echo $inputClass; ?>">
+                </div>
+            </div>
+            <div class="flex justify-end gap-3 pt-2">
+                <button type="button" data-modal-close class="rounded-lg border border-gray-300 px-5 py-2.5 text-sm font-semibold text-gray-700 hover:bg-gray-50 dark:text-gray-200">Cancel</button>
+                <button type="submit" class="rounded-lg bg-primary px-5 py-2.5 text-sm font-semibold text-white hover:bg-primary-dark">Add admin</button>
+            </div>
+        </form>
+    </div>
 </div>
+
+<!-- Edit admin -->
+<div id="editAdminModal" data-modal class="fixed inset-0 z-[1000] hidden items-center justify-center bg-black/50 p-4">
+    <div class="w-full max-w-lg rounded-xl bg-white shadow-2xl dark:bg-surface-dark">
+        <div class="flex items-center justify-between border-b border-gray-100 px-6 py-4 dark:border-gray-700">
+            <h3 class="flex items-center gap-2 text-lg font-semibold text-gray-800 dark:text-white"><span class="material-icons-outlined">edit</span> <span data-edit-title>Edit admin</span></h3>
+            <button type="button" data-modal-close class="rounded-full p-1 text-gray-500 hover:bg-gray-100"><span class="material-icons-outlined">close</span></button>
+        </div>
+        <form method="POST" class="space-y-4 px-6 py-5" autocomplete="off">
+            <?php echo csrfField(); ?>
+            <input type="hidden" name="action" value="edit">
+            <input type="hidden" name="admin_id" data-field="id">
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="edit_username">Username</label>
+                <input type="text" id="edit_username" name="username" data-field="username" required maxlength="50" class="<?php echo $inputClass; ?>">
+            </div>
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="edit_email">Email</label>
+                <input type="email" id="edit_email" name="email" data-field="email" required maxlength="100" class="<?php echo $inputClass; ?>">
+            </div>
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="edit_role">Role</label>
+                <select id="edit_role" name="role" data-field="role" class="<?php echo $inputClass; ?>">
+                    <option value="admin">Admin</option>
+                    <option value="super_admin">Super admin</option>
+                </select>
+                <p class="mt-1 hidden text-xs text-amber-700" data-last-super-note>This is the only super admin, so it must stay a super admin.</p>
+                <p class="mt-1 hidden text-xs text-amber-700" data-self-note>Changing your own role to Admin removes your access to this page.</p>
+            </div>
+            <div class="flex justify-end gap-3 pt-2">
+                <button type="button" data-modal-close class="rounded-lg border border-gray-300 px-5 py-2.5 text-sm font-semibold text-gray-700 hover:bg-gray-50 dark:text-gray-200">Cancel</button>
+                <button type="submit" class="rounded-lg bg-primary px-5 py-2.5 text-sm font-semibold text-white hover:bg-primary-dark">Save changes</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- Set new password -->
+<div id="passwordModal" data-modal class="fixed inset-0 z-[1000] hidden items-center justify-center bg-black/50 p-4">
+    <div class="w-full max-w-md rounded-xl bg-white shadow-2xl dark:bg-surface-dark">
+        <div class="flex items-center justify-between border-b border-gray-100 px-6 py-4 dark:border-gray-700">
+            <h3 class="flex items-center gap-2 text-lg font-semibold text-gray-800 dark:text-white"><span class="material-icons-outlined">lock_reset</span> <span data-password-title>Set new password</span></h3>
+            <button type="button" data-modal-close class="rounded-full p-1 text-gray-500 hover:bg-gray-100"><span class="material-icons-outlined">close</span></button>
+        </div>
+        <form method="POST" class="space-y-4 px-6 py-5" autocomplete="off">
+            <?php echo csrfField(); ?>
+            <input type="hidden" name="action" value="set_password">
+            <input type="hidden" name="admin_id" data-field="id">
+            <div class="hidden" data-current-wrap>
+                <label class="<?php echo $labelClass; ?>" for="current_password">Current password</label>
+                <input type="password" id="current_password" name="current_password" autocomplete="current-password" class="<?php echo $inputClass; ?>">
+            </div>
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="new_password">New password</label>
+                <input type="password" id="new_password" name="password" required minlength="8" autocomplete="new-password" class="<?php echo $inputClass; ?>">
+                <p class="mt-1 text-xs text-gray-500">At least 8 characters.</p>
+            </div>
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="new_password_confirm">Confirm new password</label>
+                <input type="password" id="new_password_confirm" name="password_confirm" required minlength="8" autocomplete="new-password" class="<?php echo $inputClass; ?>">
+                <p class="mt-1 hidden text-xs text-red-600" data-mismatch>Passwords do not match.</p>
+            </div>
+            <div class="flex justify-end gap-3 pt-2">
+                <button type="button" data-modal-close class="rounded-lg border border-gray-300 px-5 py-2.5 text-sm font-semibold text-gray-700 hover:bg-gray-50 dark:text-gray-200">Cancel</button>
+                <button type="submit" class="rounded-lg bg-primary px-5 py-2.5 text-sm font-semibold text-white hover:bg-primary-dark">Save password</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- Delete admin -->
+<div id="deleteModal" data-modal class="fixed inset-0 z-[1000] hidden items-center justify-center bg-black/50 p-4">
+    <div class="w-full max-w-md rounded-xl bg-white shadow-2xl dark:bg-surface-dark">
+        <div class="px-6 py-5">
+            <h3 class="flex items-center gap-2 text-lg font-semibold text-gray-800 dark:text-white"><span class="material-icons-outlined text-red-600">warning</span> Delete admin</h3>
+            <p class="mt-3 text-sm text-gray-600 dark:text-gray-300">Delete <strong data-delete-name></strong>? They will no longer be able to sign in. This cannot be undone.</p>
+        </div>
+        <form method="POST" class="flex justify-end gap-3 border-t border-gray-100 px-6 py-4 dark:border-gray-700">
+            <?php echo csrfField(); ?>
+            <input type="hidden" name="action" value="delete">
+            <input type="hidden" name="admin_id" data-field="id">
+            <button type="button" data-modal-close class="rounded-lg border border-gray-300 px-5 py-2.5 text-sm font-semibold text-gray-700 hover:bg-gray-50 dark:text-gray-200">Cancel</button>
+            <button type="submit" class="rounded-lg bg-red-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-red-700">Delete</button>
+        </form>
+    </div>
+</div>
+
+<script>
+(function () {
+    function closeMenus(except) {
+        document.querySelectorAll('[data-menu-panel]').forEach(function (panel) {
+            if (panel !== except) {
+                panel.classList.add('hidden');
+                var toggle = panel.parentElement.querySelector('[data-menu-toggle]');
+                if (toggle) toggle.setAttribute('aria-expanded', 'false');
+            }
+        });
+    }
+
+    function openModal(id) {
+        closeMenus(null);
+        var modal = document.getElementById(id);
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+        var first = modal.querySelector('input:not([type=hidden]):not([disabled]), select');
+        if (first) setTimeout(function () { first.focus(); }, 30);
+    }
+
+    function closeModal(modal) {
+        modal.classList.add('hidden');
+        modal.classList.remove('flex');
+        var form = modal.querySelector('form');
+        if (form && modal.id !== 'editAdminModal') form.reset();
+    }
+
+    document.addEventListener('click', function (e) {
+        var toggle = e.target.closest('[data-menu-toggle]');
+        if (toggle) {
+            var panel = toggle.parentElement.querySelector('[data-menu-panel]');
+            var willOpen = panel.classList.contains('hidden');
+            closeMenus(panel);
+            panel.classList.toggle('hidden', !willOpen);
+            toggle.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+            return;
+        }
+        if (!e.target.closest('[data-menu]')) closeMenus(null);
+
+        var opener = e.target.closest('[data-modal-open]');
+        if (opener) { openModal(opener.getAttribute('data-modal-open')); return; }
+
+        var closer = e.target.closest('[data-modal-close]');
+        if (closer) { closeModal(closer.closest('[data-modal]')); return; }
+
+        if (e.target.matches('[data-modal]')) { closeModal(e.target); return; }
+
+        var actionBtn = e.target.closest('[data-action]');
+        if (!actionBtn) return;
+        var admin = JSON.parse(actionBtn.getAttribute('data-admin'));
+        var action = actionBtn.getAttribute('data-action');
+
+        if (action === 'edit') {
+            var m = document.getElementById('editAdminModal');
+            m.querySelector('[data-field=id]').value = admin.id;
+            m.querySelector('[data-field=username]').value = admin.username;
+            m.querySelector('[data-field=email]').value = admin.email;
+            var role = m.querySelector('[data-field=role]');
+            role.value = admin.super ? 'super_admin' : 'admin';
+            role.disabled = !!admin.lastSuper;
+            m.querySelector('[data-last-super-note]').classList.toggle('hidden', !admin.lastSuper);
+            m.querySelector('[data-self-note]').classList.toggle('hidden', !(admin.self && !admin.lastSuper));
+            m.querySelector('[data-edit-title]').textContent = admin.self ? 'Edit my account' : 'Edit ' + admin.username;
+            openModal('editAdminModal');
+        } else if (action === 'password') {
+            var p = document.getElementById('passwordModal');
+            p.querySelector('form').reset();
+            p.querySelector('[data-field=id]').value = admin.id;
+            var currentWrap = p.querySelector('[data-current-wrap]');
+            currentWrap.classList.toggle('hidden', !admin.self);
+            currentWrap.querySelector('input').required = !!admin.self;
+            p.querySelector('[data-password-title]').textContent = admin.self ? 'Change my password' : 'Set new password for ' + admin.username;
+            p.querySelector('[data-mismatch]').classList.add('hidden');
+            openModal('passwordModal');
+        } else if (action === 'delete') {
+            var d = document.getElementById('deleteModal');
+            d.querySelector('[data-field=id]').value = admin.id;
+            d.querySelector('[data-delete-name]').textContent = admin.username;
+            openModal('deleteModal');
+        }
+    });
+
+    // A disabled select is not submitted; keep the last super admin's role in the form.
+    document.querySelector('#editAdminModal form').addEventListener('submit', function () {
+        var role = this.querySelector('[data-field=role]');
+        if (role.disabled) role.disabled = false;
+    });
+
+    document.querySelector('#passwordModal form').addEventListener('submit', function (e) {
+        var pw = this.querySelector('[name=password]').value;
+        var confirm = this.querySelector('[name=password_confirm]').value;
+        var mismatch = pw !== confirm;
+        this.querySelector('[data-mismatch]').classList.toggle('hidden', !mismatch);
+        if (mismatch) e.preventDefault();
+    });
+
+    document.addEventListener('keydown', function (e) {
+        if (e.key !== 'Escape') return;
+        closeMenus(null);
+        document.querySelectorAll('[data-modal]').forEach(function (modal) {
+            if (!modal.classList.contains('hidden')) closeModal(modal);
+        });
+    });
+})();
+</script>
 
 <?php include __DIR__ . '/includes/admin-footer.php'; ?>
