@@ -44,24 +44,43 @@ function seventhTradeHubStmt(string $sql, array $params = [])
     if (!$db) {
         return false;
     }
-    $stmt = $db->prepare($sql);
-    if (!$stmt) {
-        error_log('seventhTradeHub prepare failed: ' . $db->error);
-        return false;
-    }
-    if ($params) {
-        $types = '';
-        foreach ($params as $param) {
-            $types .= is_int($param) ? 'i' : (is_float($param) ? 'd' : 's');
+    // Older config.php files leave mysqli in exception mode; treat a throw like a false return.
+    try {
+        $stmt = $db->prepare($sql);
+        if (!$stmt) {
+            error_log('seventhTradeHub prepare failed: ' . $db->error);
+            return false;
         }
-        $stmt->bind_param($types, ...$params);
-    }
-    if (!$stmt->execute()) {
-        error_log('seventhTradeHub execute failed: ' . $stmt->error);
-        $stmt->close();
+        if ($params) {
+            $types = '';
+            foreach ($params as $param) {
+                $types .= is_int($param) ? 'i' : (is_float($param) ? 'd' : 's');
+            }
+            $stmt->bind_param($types, ...$params);
+        }
+        if (!$stmt->execute()) {
+            error_log('seventhTradeHub execute failed: ' . $stmt->error);
+            $stmt->close();
+            return false;
+        }
+        return $stmt;
+    } catch (Throwable $e) {
+        error_log('seventhTradeHub query failed: ' . $e->getMessage());
         return false;
     }
-    return $stmt;
+}
+
+/**
+ * @return mysqli_result|bool
+ */
+function seventhTradeHubQuery(mysqli $db, string $sql)
+{
+    try {
+        return $db->query($sql);
+    } catch (Throwable $e) {
+        error_log('seventhTradeHub query failed: ' . $e->getMessage());
+        return false;
+    }
 }
 
 function seventhTradeHubRun(string $sql, array $params = []): bool
@@ -106,7 +125,7 @@ function seventhTradeHubNowUtc(): string
 function seventhTradeHubTableExists(mysqli $db, string $table): bool
 {
     $safe = $db->real_escape_string($table);
-    $result = $db->query("SHOW TABLES LIKE '{$safe}'");
+    $result = seventhTradeHubQuery($db, "SHOW TABLES LIKE '{$safe}'");
     $exists = $result && $result->num_rows > 0;
     if ($result instanceof mysqli_result) {
         $result->free();
@@ -118,7 +137,7 @@ function seventhTradeHubColumnExists(mysqli $db, string $table, string $column):
 {
     $safeTable = str_replace('`', '', $table);
     $safeColumn = $db->real_escape_string($column);
-    $result = $db->query("SHOW COLUMNS FROM `{$safeTable}` LIKE '{$safeColumn}'");
+    $result = seventhTradeHubQuery($db, "SHOW COLUMNS FROM `{$safeTable}` LIKE '{$safeColumn}'");
     $exists = $result && $result->num_rows > 0;
     if ($result instanceof mysqli_result) {
         $result->free();
@@ -200,25 +219,24 @@ function seventhTradeHubEnsureSchema(?mysqli $db = null, bool $force = false): b
     ];
 
     foreach ($statements as $sql) {
-        if (!$db->query($sql)) {
+        if (!seventhTradeHubQuery($db, $sql)) {
             error_log('seventhTradeHubEnsureSchema: ' . $db->error);
             return false;
         }
     }
 
     $now = seventhTradeHubNowUtc();
-    $stmt = $db->prepare('INSERT IGNORE INTO seventh_tradehub_integrations (context, enabled, created_at, updated_at) VALUES (?, 0, ?, ?)');
-    if ($stmt) {
-        $context = SEVENTH_TRADEHUB_CONTEXT_OWNED;
-        $stmt->bind_param('sss', $context, $now, $now);
-        $stmt->execute();
-        $stmt->close();
-    }
+    seventhTradeHubRun(
+        'INSERT IGNORE INTO seventh_tradehub_integrations (context, enabled, created_at, updated_at) VALUES (?, 0, ?, ?)',
+        [SEVENTH_TRADEHUB_CONTEXT_OWNED, $now, $now]
+    );
 
     if (seventhTradeHubTableExists($db, 'admin_users')) {
         if (!seventhTradeHubColumnExists($db, 'admin_users', 'is_super_admin')) {
-            if (!$db->query('ALTER TABLE admin_users ADD COLUMN is_super_admin TINYINT(1) NOT NULL DEFAULT 0')) {
-                error_log('seventhTradeHubEnsureSchema: ' . $db->error);
+            seventhTradeHubQuery($db, 'ALTER TABLE admin_users ADD COLUMN is_super_admin TINYINT(1) NOT NULL DEFAULT 0');
+            // A parallel request may have added it first; only fail if it is still missing.
+            if (!seventhTradeHubColumnExists($db, 'admin_users', 'is_super_admin')) {
+                error_log('seventhTradeHubEnsureSchema: could not add admin_users.is_super_admin');
                 return false;
             }
         }
@@ -226,9 +244,13 @@ function seventhTradeHubEnsureSchema(?mysqli $db = null, bool $force = false): b
     }
 
     if (seventhTradeHubTableExists($db, 'settings')) {
-        $db->query("INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('seventh_tradehub_hub_url', '" . $db->real_escape_string(SEVENTH_TRADEHUB_DEFAULT_HUB_URL) . "')");
+        seventhTradeHubQuery($db, "INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('seventh_tradehub_hub_url', '" . $db->real_escape_string(SEVENTH_TRADEHUB_DEFAULT_HUB_URL) . "')");
         if (function_exists('updateSetting')) {
-            updateSetting('seventh_tradehub_schema_version', SEVENTH_TRADEHUB_SCHEMA_VERSION);
+            try {
+                updateSetting('seventh_tradehub_schema_version', SEVENTH_TRADEHUB_SCHEMA_VERSION);
+            } catch (Throwable $e) {
+                error_log('seventhTradeHubEnsureSchema: ' . $e->getMessage());
+            }
         }
     }
     $done = true;
@@ -237,13 +259,13 @@ function seventhTradeHubEnsureSchema(?mysqli $db = null, bool $force = false): b
 
 function seventhTradeHubEnsureOneSuperAdmin(mysqli $db): void
 {
-    $result = $db->query('SELECT COUNT(*) AS total FROM admin_users WHERE is_super_admin = 1');
-    $row = $result ? $result->fetch_assoc() : null;
+    $result = seventhTradeHubQuery($db, 'SELECT COUNT(*) AS total FROM admin_users WHERE is_super_admin = 1');
+    $row = $result instanceof mysqli_result ? $result->fetch_assoc() : null;
     if ($result instanceof mysqli_result) {
         $result->free();
     }
     if ($row && (int) $row['total'] === 0) {
-        $db->query('UPDATE admin_users SET is_super_admin = 1 ORDER BY id ASC LIMIT 1');
+        seventhTradeHubQuery($db, 'UPDATE admin_users SET is_super_admin = 1 ORDER BY id ASC LIMIT 1');
     }
 }
 

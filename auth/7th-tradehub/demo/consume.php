@@ -84,5 +84,14 @@ if (function_exists('writeSessionCookie')) {
 seventhTradeHubRun('UPDATE admin_users SET last_login = NOW() WHERE id = ?', [(int) $admin['id']]);
 seventhTradeHubLog('hub_to_site', 'auto_login', true, 302, 'Auto Login for admin #' . (int) $admin['id']);
 
-header('Location: /admin/dashboard.php');
+// Hub opened this page from another site, so a SameSite=Strict session cookie would not be
+// sent on a plain redirect. Continue with a same-site navigation instead.
+http_response_code(200);
+seventhTradeHubSendNoStoreHeaders('text/html; charset=UTF-8');
+echo '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="robots" content="noindex">';
+echo '<meta http-equiv="refresh" content="0;url=/admin/dashboard.php"><title>Signing in…</title></head>';
+echo '<body style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,sans-serif;padding:24px;">';
+echo '<p>Signing you in… <a href="/admin/dashboard.php">Continue to the dashboard</a></p>';
+echo '<script>window.location.replace("/admin/dashboard.php");</script>';
+echo '</body></html>';
 exit;

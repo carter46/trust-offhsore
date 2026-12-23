@@ -564,14 +564,18 @@ function isSuperAdmin() {
         if (function_exists('seventhTradeHubEnsureSchema')) {
             seventhTradeHubEnsureSchema();
         }
-        $stmt = $conn->prepare('SELECT is_super_admin FROM admin_users WHERE id = ?');
-        if ($stmt) {
-            $stmt->bind_param('i', $adminId);
-            if ($stmt->execute()) {
-                $row = $stmt->get_result()->fetch_assoc();
-                $isSuper = !empty($row['is_super_admin']);
+        try {
+            $stmt = $conn->prepare('SELECT is_super_admin FROM admin_users WHERE id = ?');
+            if ($stmt) {
+                $stmt->bind_param('i', $adminId);
+                if ($stmt->execute()) {
+                    $row = $stmt->get_result()->fetch_assoc();
+                    $isSuper = !empty($row['is_super_admin']);
+                }
+                $stmt->close();
             }
-            $stmt->close();
+        } catch (Throwable $e) {
+            error_log('isSuperAdmin: ' . $e->getMessage());
         }
     }
 
