@@ -9,10 +9,10 @@ requireSuperAdmin();
 
 $currentAdminId = (int) ($_SESSION['admin_user_id'] ?? 0);
 
-function adminsFlash(string $type, string $message): void
+function adminsFlash(string $type, string $message, string $anchor = ''): void
 {
-    $_SESSION['admins_flash_' . $type] = $message;
-    header('Location: /admin/admins.php');
+    $_SESSION[($anchor === 'seventh-tradehub' ? 'admins_hub_flash_' : 'admins_flash_') . $type] = $message;
+    header('Location: /admin/admins.php' . ($anchor !== '' ? '#' . $anchor : ''));
     exit;
 }
 
@@ -74,6 +74,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
     $action = (string) ($_POST['action'] ?? '');
     $targetId = (int) ($_POST['admin_id'] ?? 0);
+
+    if ($action === 'hub_save') {
+        $hubIntegrationId = trim((string) ($_POST['hub_integration_id'] ?? ''));
+        $hubEmail = trim((string) ($_POST['hub_expected_admin_email'] ?? ''));
+        $hubUrl = trim((string) ($_POST['hub_url'] ?? ''));
+        if ($hubEmail !== '' && !filter_var($hubEmail, FILTER_VALIDATE_EMAIL)) {
+            adminsFlash('error', 'Hub admin email is not a valid email address.', 'seventh-tradehub');
+        }
+        if ($hubUrl !== '' && !preg_match('#^https://#i', $hubUrl)) {
+            adminsFlash('error', 'Hub URL must start with https://', 'seventh-tradehub');
+        }
+        if ($hubIntegrationId !== '' && !preg_match('/^[A-Za-z0-9_.:-]{1,64}$/', $hubIntegrationId)) {
+            adminsFlash('error', 'Integration ID looks wrong. Copy it from 7th Trade Hub.', 'seventh-tradehub');
+        }
+        $saved = seventhTradeHubSaveIntegration([
+            'integration_id' => $hubIntegrationId,
+            'client_id' => $_POST['hub_client_id'] ?? '',
+            'client_secret' => $_POST['hub_client_secret'] ?? '',
+            'webhook_secret' => $_POST['hub_webhook_secret'] ?? '',
+            'expected_admin_email' => $hubEmail,
+            'enabled' => !empty($_POST['hub_enabled']),
+            'hub_url' => $hubUrl,
+        ]);
+        if (!$saved) {
+            adminsFlash('error', 'Could not save 7th Trade Hub settings.', 'seventh-tradehub');
+        }
+        writeAppLog('settings', '7th Trade Hub settings saved', ['admin_id' => $currentAdminId]);
+        adminsFlash('success', '7th Trade Hub settings saved.', 'seventh-tradehub');
+    }
+    if ($action === 'hub_pull' || $action === 'hub_ping') {
+        $hubResult = $action === 'hub_pull' ? seventhTradeHubPullSubscription(10) : seventhTradeHubSendWebhookPing();
+        adminsFlash(!empty($hubResult['ok']) ? 'success' : 'error', (string) ($hubResult['message'] ?? ''), 'seventh-tradehub');
+    }
 
     if ($action === 'add') {
         $username = trim((string) ($_POST['username'] ?? ''));
@@ -192,7 +225,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 $success = (string) ($_SESSION['admins_flash_success'] ?? '');
 $error = (string) ($_SESSION['admins_flash_error'] ?? '');
-unset($_SESSION['admins_flash_success'], $_SESSION['admins_flash_error']);
+$hubSuccess = (string) ($_SESSION['admins_hub_flash_success'] ?? '');
+$hubError = (string) ($_SESSION['admins_hub_flash_error'] ?? '');
+unset($_SESSION['admins_flash_success'], $_SESSION['admins_flash_error'], $_SESSION['admins_hub_flash_success'], $_SESSION['admins_hub_flash_error']);
 
 $admins = [];
 $result = $conn->query('SELECT id, username, email, is_super_admin, last_login, created_at FROM admin_users ORDER BY is_super_admin DESC, id ASC');
@@ -204,8 +239,13 @@ $superCount = 0;
 foreach ($admins as $row) {
     $superCount += !empty($row['is_super_admin']) ? 1 : 0;
 }
-$hubIntegration = seventhTradeHubGetIntegration();
-$hubAdminEmail = strtolower(trim((string) ($hubIntegration['expected_admin_email'] ?? '')));
+$hubRow = seventhTradeHubGetIntegration() ?: [];
+$hubAdminEmail = strtolower(trim((string) ($hubRow['expected_admin_email'] ?? '')));
+$hubOperational = seventhTradeHubIntegrationIsOperational($hubRow);
+$hubSubscription = !empty($hubRow['integration_id']) ? seventhTradeHubGetSubscription(trim((string) $hubRow['integration_id'])) : null;
+$hubShutdown = seventhTradeHubIsOwnedSiteShutdown();
+$hubLogs = seventhTradeHubRecentLogs(15);
+$siteBase = ((!empty($isHttps) || (($_SERVER['HTTPS'] ?? '') !== '' && $_SERVER['HTTPS'] !== 'off')) ? 'https' : 'http') . '://' . ($_SERVER['HTTP_HOST'] ?? 'your-domain.com');
 
 include __DIR__ . '/includes/admin-header.php';
 
@@ -286,7 +326,7 @@ $labelClass = 'block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1
                         class="flex h-9 w-9 items-center justify-center rounded-full text-gray-500 hover:bg-gray-100 hover:text-gray-800 dark:hover:bg-gray-700">
                     <span class="material-icons-outlined">more_vert</span>
                 </button>
-                <div data-menu-panel class="absolute right-0 z-30 mt-1 hidden w-52 overflow-hidden rounded-lg border border-gray-100 bg-white py-1 shadow-lg dark:border-gray-700 dark:bg-surface-dark">
+                <div data-menu-panel class="fixed z-[900] hidden w-52 overflow-hidden rounded-lg border border-gray-100 bg-white py-1 shadow-lg dark:border-gray-700 dark:bg-surface-dark">
                     <button type="button" data-action="edit" data-admin="<?php echo $rowData; ?>" class="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-gray-700 hover:bg-gray-50 dark:text-gray-200 dark:hover:bg-gray-700">
                         <span class="material-icons-outlined text-[18px]">edit</span> Edit
                     </button>
@@ -304,6 +344,134 @@ $labelClass = 'block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1
         </li>
     <?php endforeach; ?>
     </ul>
+</div>
+
+<!-- 7th Trade Hub integration -->
+<div id="seventh-tradehub" class="mt-8 bg-white dark:bg-surface-dark rounded-xl shadow scroll-mt-20">
+    <div class="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-gray-100 dark:border-gray-700">
+        <h2 class="flex items-center gap-2 text-lg font-semibold text-gray-800 dark:text-white"><span class="material-icons-outlined">hub</span> 7th Trade Hub Integration</h2>
+        <span class="rounded-full px-2.5 py-0.5 text-xs font-semibold <?php echo $hubOperational ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-700'; ?>"><?php echo $hubOperational ? 'Enabled' : (!empty($hubRow['enabled']) ? 'Incomplete' : 'Disabled'); ?></span>
+    </div>
+    <div class="px-6 py-5">
+        <?php if ($hubSuccess): ?>
+            <div class="mb-5 flex items-center gap-2 rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-green-800">
+                <span class="material-icons-outlined text-[20px]">check_circle</span> <?php echo htmlspecialchars($hubSuccess); ?>
+            </div>
+        <?php endif; ?>
+        <?php if ($hubError): ?>
+            <div class="mb-5 flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-red-800">
+                <span class="material-icons-outlined text-[20px]">error_outline</span> <?php echo htmlspecialchars($hubError); ?>
+            </div>
+        <?php endif; ?>
+        <p class="mb-5 text-sm text-gray-600 dark:text-gray-400">
+            Connects this website to its 7th Trade Hub subscription. When Hub shuts the site down or the subscription expires,
+            visitors see "Session expired" and regular admins see a renewal notice. Super administrators keep access.
+            If Hub cannot be reached, the site stays as it was.
+        </p>
+
+        <div class="mb-6 grid gap-3 text-sm sm:grid-cols-3">
+            <div class="rounded-lg border border-gray-200 p-3 dark:border-gray-700">
+                <div class="text-xs uppercase text-gray-500">Subscription</div>
+                <div class="font-semibold text-gray-800 dark:text-gray-100"><?php echo htmlspecialchars($hubSubscription['status'] ?? 'Not synced yet'); ?></div>
+            </div>
+            <div class="rounded-lg border border-gray-200 p-3 dark:border-gray-700">
+                <div class="text-xs uppercase text-gray-500">Expires (UTC)</div>
+                <div class="font-semibold text-gray-800 dark:text-gray-100"><?php echo htmlspecialchars($hubSubscription['expires_at'] ?? '—'); ?></div>
+                <div class="text-xs text-gray-500">Last sync: <?php echo htmlspecialchars($hubSubscription['last_sync_at'] ?? 'never'); ?></div>
+            </div>
+            <div class="rounded-lg border p-3 <?php echo $hubShutdown ? 'border-red-300 bg-red-50' : 'border-gray-200 dark:border-gray-700'; ?>">
+                <div class="text-xs uppercase text-gray-500">Site</div>
+                <div class="font-semibold <?php echo $hubShutdown ? 'text-red-700' : 'text-green-700'; ?>"><?php echo $hubShutdown ? 'Offline' : 'Online'; ?></div>
+            </div>
+        </div>
+
+        <div class="mb-6 space-y-1 rounded-lg bg-gray-50 p-4 text-xs text-gray-700 dark:bg-gray-800 dark:text-gray-300">
+            <div class="mb-1 text-sm font-semibold">Site URL to enter on 7th Trade Hub</div>
+            <div><code><?php echo htmlspecialchars($siteBase); ?></code></div>
+            <div class="text-gray-500">Hub calls <code>/api/7th-tradehub/v1/health</code>, <code>/api/7th-tradehub/v1/subscription/sync</code> and opens <code>/auth/7th-tradehub/demo/consume</code> for Auto Login.</div>
+        </div>
+
+        <form method="POST" class="grid gap-4 md:grid-cols-2" autocomplete="off">
+            <?php echo csrfField(); ?>
+            <input type="hidden" name="action" value="hub_save">
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="hub_integration_id">Integration ID</label>
+                <input type="text" id="hub_integration_id" name="hub_integration_id" value="<?php echo htmlspecialchars((string) ($hubRow['integration_id'] ?? '')); ?>" class="<?php echo $inputClass; ?>">
+            </div>
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="hub_client_id">Client ID</label>
+                <input type="text" id="hub_client_id" name="hub_client_id" value="<?php echo htmlspecialchars((string) ($hubRow['client_id'] ?? '')); ?>" class="<?php echo $inputClass; ?>">
+            </div>
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="hub_client_secret">Client Secret</label>
+                <input type="password" id="hub_client_secret" name="hub_client_secret" value="" autocomplete="new-password"
+                       placeholder="<?php echo !empty($hubRow['client_secret_enc']) ? 'Saved — leave blank to keep' : 'Paste from 7th Trade Hub'; ?>" class="<?php echo $inputClass; ?>">
+            </div>
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="hub_webhook_secret">Webhook Secret</label>
+                <input type="password" id="hub_webhook_secret" name="hub_webhook_secret" value="" autocomplete="new-password"
+                       placeholder="<?php echo !empty($hubRow['webhook_secret_enc']) ? 'Saved — leave blank to keep' : 'Paste from 7th Trade Hub'; ?>" class="<?php echo $inputClass; ?>">
+            </div>
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="hub_expected_admin_email">Hub admin email</label>
+                <input type="email" id="hub_expected_admin_email" name="hub_expected_admin_email" value="<?php echo htmlspecialchars((string) ($hubRow['expected_admin_email'] ?? '')); ?>" class="<?php echo $inputClass; ?>">
+                <p class="mt-1 text-xs text-gray-500">The regular admin Hub Auto Login signs in. Must match a regular admin listed above.</p>
+            </div>
+            <div>
+                <label class="<?php echo $labelClass; ?>" for="hub_url">Hub URL</label>
+                <input type="url" id="hub_url" name="hub_url" value="<?php echo htmlspecialchars(seventhTradeHubHubUrl()); ?>" class="<?php echo $inputClass; ?>">
+            </div>
+            <div class="md:col-span-2">
+                <label class="inline-flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                    <input type="checkbox" name="hub_enabled" value="1" <?php echo !empty($hubRow['enabled']) ? 'checked' : ''; ?>>
+                    Enable 7th Trade Hub integration
+                </label>
+            </div>
+            <div class="md:col-span-2 flex flex-wrap items-center gap-3">
+                <button type="submit" class="rounded-lg bg-primary px-5 py-2.5 text-sm font-semibold text-white hover:bg-primary-dark">Save Hub settings</button>
+                <button type="submit" form="hubPullForm" class="rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-semibold text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-800">Pull subscription from Hub</button>
+                <button type="submit" form="hubPingForm" class="rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-semibold text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-800">Send webhook ping</button>
+            </div>
+        </form>
+        <form id="hubPullForm" method="POST" class="hidden">
+            <?php echo csrfField(); ?>
+            <input type="hidden" name="action" value="hub_pull">
+        </form>
+        <form id="hubPingForm" method="POST" class="hidden">
+            <?php echo csrfField(); ?>
+            <input type="hidden" name="action" value="hub_ping">
+        </form>
+
+        <h3 class="mt-8 mb-2 text-sm font-semibold text-gray-800 dark:text-white">Recent activity</h3>
+        <?php if (empty($hubLogs)): ?>
+            <p class="text-sm text-gray-500">Nothing yet.</p>
+        <?php else: ?>
+            <div class="overflow-x-auto">
+                <table class="min-w-full text-xs">
+                    <thead>
+                        <tr class="border-b border-gray-200 text-left text-gray-600 dark:border-gray-700 dark:text-gray-300">
+                            <th class="py-2 pr-4">When (UTC)</th>
+                            <th class="py-2 pr-4">Direction</th>
+                            <th class="py-2 pr-4">Action</th>
+                            <th class="py-2 pr-4">Result</th>
+                            <th class="py-2">Message</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                    <?php foreach ($hubLogs as $log): ?>
+                        <tr class="border-b border-gray-100 align-top dark:border-gray-800">
+                            <td class="whitespace-nowrap py-1 pr-4 text-gray-600"><?php echo htmlspecialchars((string) $log['created_at']); ?></td>
+                            <td class="whitespace-nowrap py-1 pr-4"><?php echo htmlspecialchars(str_replace('_', ' ', (string) $log['direction'])); ?></td>
+                            <td class="whitespace-nowrap py-1 pr-4"><?php echo htmlspecialchars(str_replace('_', ' ', (string) $log['action'])); ?></td>
+                            <td class="whitespace-nowrap py-1 pr-4 <?php echo !empty($log['ok']) ? 'text-green-700' : 'text-red-700'; ?>"><?php echo !empty($log['ok']) ? 'OK' : 'Failed'; ?><?php echo $log['http_status'] ? ' (' . (int) $log['http_status'] . ')' : ''; ?></td>
+                            <td class="py-1 text-gray-700 dark:text-gray-300"><?php echo htmlspecialchars((string) $log['message']); ?></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+        <?php endif; ?>
+    </div>
 </div>
 
 <!-- Add admin -->
@@ -450,6 +618,24 @@ $labelClass = 'block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1
         });
     }
 
+    // Fixed to the viewport so card edges never clip it; flips up near the bottom of the screen.
+    function positionMenu(toggle, panel) {
+        var rect = toggle.getBoundingClientRect();
+        var gap = 4;
+        var width = panel.offsetWidth;
+        var height = panel.offsetHeight;
+        var left = Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8);
+        var top = rect.bottom + gap;
+        if (top + height > window.innerHeight - 8 && rect.top - gap - height >= 8) {
+            top = rect.top - gap - height;
+        }
+        panel.style.left = left + 'px';
+        panel.style.top = top + 'px';
+    }
+
+    window.addEventListener('scroll', function () { closeMenus(null); }, true);
+    window.addEventListener('resize', function () { closeMenus(null); });
+
     function openModal(id) {
         closeMenus(null);
         var modal = document.getElementById(id);
@@ -474,6 +660,7 @@ $labelClass = 'block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1
             closeMenus(panel);
             panel.classList.toggle('hidden', !willOpen);
             toggle.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+            if (willOpen) positionMenu(toggle, panel);
             return;
         }
         if (!e.target.closest('[data-menu]')) closeMenus(null);
