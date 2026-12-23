@@ -112,12 +112,14 @@ $companyName = getSetting('company_name', 'Admin Setup');
             <?php elseif (!$setupAllowed && !$success): ?>
                 <div class="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-3 rounded-lg text-sm mb-6">
                     <p class="font-semibold mb-2">Setup is locked</p>
-                    <p>An admin account already exists. To add another without logging in:</p>
+                    <p>An admin account already exists.</p>
+                    <p class="mt-2"><strong>Easiest:</strong> log in as a super administrator and open <a href="/admin/admins.php" class="underline">Admin → Admins</a> to add the new admin.</p>
+                    <p class="mt-3">To add one without logging in:</p>
                     <ol class="list-decimal ml-5 mt-2 space-y-1">
                         <li>Open <code class="text-xs bg-amber-100 px-1 rounded">config.php</code> on the server</li>
-                        <li>Set <code class="text-xs bg-amber-100 px-1 rounded">ADMIN_SETUP_KEY</code> to a long random string</li>
+                        <li>Find <code class="text-xs bg-amber-100 px-1 rounded">define('ADMIN_SETUP_KEY', '');</code> (add that line if it is missing) and put a long random string between the quotes</li>
                         <li>Reload this page and submit the form with that key</li>
-                        <li>Clear the key and delete <code class="text-xs bg-amber-100 px-1 rounded">setup-admin.php</code></li>
+                        <li>Set the key back to <code class="text-xs bg-amber-100 px-1 rounded">''</code></li>
                     </ol>
                 </div>
             <?php endif; ?>

@@ -111,6 +111,14 @@ date_default_timezone_set('UTC');
  */
 define('ADMIN_PASSWORD_RESET_ENABLED', false);
 
+/**
+ * Setup key for /setup-admin.php (adding an admin without logging in).
+ * Empty = locked. To use it: put a long random string here, open /setup-admin.php,
+ * create the admin, then set it back to ''.
+ * Logged-in super administrators can add admins from Admin > Admins instead.
+ */
+define('ADMIN_SETUP_KEY', '');
+
 function getDBConnection() {
     global $conn;
     return $conn;
