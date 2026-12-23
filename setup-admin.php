@@ -4,7 +4,9 @@
  *
  * - If no admin users exist: create the first admin (no key required).
  * - If admins already exist: set ADMIN_SETUP_KEY in config.php, use this page once,
- *   then clear the key and delete this file.
+ *   then set the key back to ''.
+ * Accounts created here are super administrators. Entering an existing username with
+ * its current password (and the key) promotes that account to super administrator.
  *
  * URL: /setup-admin.php
  */
@@ -53,32 +55,49 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $setupAllowed) {
         }
     }
 
+    // Anyone who can use this page can edit config.php, so accounts made here are super admins.
+    $superReady = function_exists('seventhTradeHubEnsureSchema') && seventhTradeHubEnsureSchema();
+
     if ($error === '') {
-        $checkStmt = $conn->prepare('SELECT id FROM admin_users WHERE username = ? LIMIT 1');
+        $checkStmt = $conn->prepare('SELECT id, password_hash FROM admin_users WHERE username = ? LIMIT 1');
         $checkStmt->bind_param('s', $username);
         $checkStmt->execute();
         $existing = $checkStmt->get_result()->fetch_assoc();
         $checkStmt->close();
 
         if ($existing) {
-            $error = 'That username is already taken. Choose a different one or log in.';
+            if (!$firstInstall && $superReady && password_verify($password, (string) $existing['password_hash'])) {
+                $existingId = (int) $existing['id'];
+                $promoteStmt = $conn->prepare('UPDATE admin_users SET is_super_admin = 1 WHERE id = ?');
+                $promoteStmt->bind_param('i', $existingId);
+                if ($promoteStmt->execute()) {
+                    $createdUsername = $username;
+                    $success = 'That account already existed, so it has been made a super administrator. Log out and log back in.';
+                } else {
+                    $error = 'Could not update the account. Database error.';
+                }
+                $promoteStmt->close();
+            } else {
+                $error = 'That username is already taken. To make it a super administrator, enter its current password; otherwise choose a different username.';
+            }
         } else {
             $passwordHash = password_hash($password, PASSWORD_DEFAULT);
             $emailValue = $email !== '' ? $email : '';
 
-            $insertStmt = $conn->prepare('INSERT INTO admin_users (username, password_hash, email) VALUES (?, ?, ?)');
+            if ($superReady) {
+                $insertStmt = $conn->prepare('INSERT INTO admin_users (username, password_hash, email, is_super_admin) VALUES (?, ?, ?, 1)');
+            } else {
+                $insertStmt = $conn->prepare('INSERT INTO admin_users (username, password_hash, email) VALUES (?, ?, ?)');
+            }
             $insertStmt->bind_param('sss', $username, $passwordHash, $emailValue);
 
             if ($insertStmt->execute()) {
                 $createdUsername = $username;
-                $success = 'Admin account created successfully. You can log in now.';
+                $success = $superReady
+                    ? 'Super administrator account created. You can log in now.'
+                    : 'Admin account created successfully. You can log in now.';
                 $adminCount++;
-                if ($firstInstall) {
-                    $firstInstall = false;
-                    if (function_exists('seventhTradeHubEnsureSchema') && seventhTradeHubEnsureSchema()) {
-                        seventhTradeHubEnsureOneSuperAdmin($conn);
-                    }
-                }
+                $firstInstall = false;
             } else {
                 $error = 'Could not create admin account. Database error.';
             }
