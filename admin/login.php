@@ -50,6 +50,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $_SESSION['admin_logged_in'] = true;
                     $_SESSION['admin_user_id'] = $row['id'];
                     $_SESSION['admin_username'] = $row['username'];
+                    isSuperAdmin();
 
                     if (function_exists('writeSessionCookie')) {
                         writeSessionCookie(!empty($isHttps));

@@ -52,7 +52,7 @@ $navLinks = [
     <meta charset="utf-8"/>
     <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
     <title><?php echo htmlspecialchars($siteTitle); ?></title>
-    <link rel="icon" type="image/x-icon" href="<?php echo htmlspecialchars(getSetting('site_favicon', '/asset/logo1.png')); ?>">
+    <link rel="icon" type="image/x-icon" href="<?php echo htmlspecialchars(getFavicon()); ?>">
     <link href="https://fonts.googleapis.com" rel="preconnect"/>
     <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700;800&display=swap" rel="stylesheet"/>

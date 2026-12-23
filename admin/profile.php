@@ -65,6 +65,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 
                 if ($updateStmt->execute()) {
                     $success = 'Password changed successfully!';
+                    seventhTradeHubMaybeSyncOwnedAdminCredentials($userId, '', '', $newPassword);
                 } else {
                     $error = 'Failed to update password.';
                 }
@@ -102,6 +103,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 
                 if ($updateStmt->execute()) {
                     $success = 'Email updated successfully! You can now sign in with this email or your username.';
+                    seventhTradeHubMaybeSyncOwnedAdminCredentials($userId, (string) ($user['email'] ?? ''), $newEmail, '');
                     // Refresh user data
                     $stmt = $conn->prepare("SELECT username, email FROM admin_users WHERE id = ?");
                     $stmt->bind_param("i", $userId);

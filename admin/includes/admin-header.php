@@ -12,6 +12,18 @@ $secondaryColor = getSetting('secondary_color', '#FF6200');
 // Auto-generate dark variants (30% darker)
 $primaryDark = darkenColor($primaryColor, 30);
 $secondaryDark = darkenColor($secondaryColor, 30);
+
+$adminIsSuper = isSuperAdmin();
+$siteShutdownActive = false;
+if ($adminIsSuper) {
+    try {
+        $siteShutdownActive = seventhTradeHubIsOwnedSiteShutdown();
+    } catch (Throwable $e) {
+        $siteShutdownActive = false;
+    }
+}
+$headerFlashError = (string) ($_SESSION['flash_error'] ?? '');
+unset($_SESSION['flash_error']);
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -67,6 +79,11 @@ $secondaryDark = darkenColor($secondaryColor, 30);
                         <a href="/admin/settings.php" class="px-3 py-2 rounded text-sm font-medium hover:bg-primary-dark <?php echo $currentPage === 'settings.php' ? 'bg-primary-dark' : ''; ?>">
                             Settings
                         </a>
+                        <?php if ($adminIsSuper): ?>
+                        <a href="/admin/admins.php" class="px-3 py-2 rounded text-sm font-medium hover:bg-primary-dark <?php echo $currentPage === 'admins.php' ? 'bg-primary-dark' : ''; ?>">
+                            Admins
+                        </a>
+                        <?php endif; ?>
                     </div>
                 </div>
                 <div class="flex items-center space-x-4">
@@ -127,6 +144,13 @@ $secondaryDark = darkenColor($secondaryColor, 30);
                     <span>Settings</span>
                 </a>
             </li>
+            <?php if ($adminIsSuper): ?>
+            <li class="border-b border-gray-200 dark:border-gray-700">
+                <a href="/admin/admins.php" class="w-full px-4 py-4 flex items-center text-left text-[15px] text-gray-700 dark:text-gray-200 <?php echo $currentPage === 'admins.php' ? 'bg-primary/10 text-primary dark:text-purple-300' : ''; ?>">
+                    <span>Admins</span>
+                </a>
+            </li>
+            <?php endif; ?>
             <li class="border-b border-gray-200 dark:border-gray-700">
                 <a href="/admin/profile.php" class="w-full px-4 py-4 flex items-center text-left text-[15px] text-gray-700 dark:text-gray-200 <?php echo $currentPage === 'profile.php' ? 'bg-primary/10 text-primary dark:text-purple-300' : ''; ?>">
                     <span>Profile</span>
@@ -142,4 +166,12 @@ $secondaryDark = darkenColor($secondaryColor, 30);
 
     <script src="/js/mobile-menu.js"></script>
     <main class="max-w-7xl mx-auto px-4 py-8">
+    <?php if ($siteShutdownActive): ?>
+        <div class="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+            7th Trade Hub has this website offline (subscription <?php echo htmlspecialchars(seventhTradeHubOwnedSubscriptionStatus() ?: 'offline'); ?>). Visitors see "Session expired" and other admins see the subscription notice. You can still work here because you are a super administrator.
+        </div>
+    <?php endif; ?>
+    <?php if ($headerFlashError !== ''): ?>
+        <div class="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"><?php echo htmlspecialchars($headerFlashError); ?></div>
+    <?php endif; ?>
 

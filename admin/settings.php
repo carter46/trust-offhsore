@@ -173,6 +173,49 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrfValid()) {
     exit;
 }
 
+// ---- 7th Trade Hub card (super admins only) ----
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['hub_action'])) {
+    if (!isSuperAdmin()) {
+        $_SESSION['settings_flash_error'] = 'Only a super administrator can change 7th Trade Hub settings.';
+        header('Location: /admin/settings.php#seventh-tradehub');
+        exit;
+    }
+    $hubAction = (string) $_POST['hub_action'];
+    if ($hubAction === 'save') {
+        $hubIntegrationId = trim((string) ($_POST['hub_integration_id'] ?? ''));
+        $hubEmail = trim((string) ($_POST['hub_expected_admin_email'] ?? ''));
+        $hubUrl = trim((string) ($_POST['hub_url'] ?? ''));
+        if ($hubEmail !== '' && !filter_var($hubEmail, FILTER_VALIDATE_EMAIL)) {
+            $_SESSION['settings_flash_error'] = 'Hub admin email is not a valid email address.';
+        } elseif ($hubUrl !== '' && !preg_match('#^https://#i', $hubUrl)) {
+            $_SESSION['settings_flash_error'] = 'Hub URL must start with https://';
+        } elseif ($hubIntegrationId !== '' && !preg_match('/^[A-Za-z0-9_.:-]{1,64}$/', $hubIntegrationId)) {
+            $_SESSION['settings_flash_error'] = 'Integration ID looks wrong. Copy it from 7th Trade Hub.';
+        } elseif (seventhTradeHubSaveIntegration([
+            'integration_id' => $hubIntegrationId,
+            'client_id' => $_POST['hub_client_id'] ?? '',
+            'client_secret' => $_POST['hub_client_secret'] ?? '',
+            'webhook_secret' => $_POST['hub_webhook_secret'] ?? '',
+            'expected_admin_email' => $hubEmail,
+            'enabled' => !empty($_POST['hub_enabled']),
+            'hub_url' => $hubUrl,
+        ])) {
+            writeAppLog('settings', '7th Trade Hub settings saved', ['admin_id' => $_SESSION['admin_user_id'] ?? null]);
+            $_SESSION['settings_flash_success'] = '7th Trade Hub settings saved.';
+        } else {
+            $_SESSION['settings_flash_error'] = 'Could not save 7th Trade Hub settings.';
+        }
+    } elseif ($hubAction === 'pull') {
+        $pull = seventhTradeHubPullSubscription(10);
+        $_SESSION[$pull['ok'] ? 'settings_flash_success' : 'settings_flash_error'] = $pull['message'];
+    } elseif ($hubAction === 'ping') {
+        $ping = seventhTradeHubSendWebhookPing();
+        $_SESSION[$ping['ok'] ? 'settings_flash_success' : 'settings_flash_error'] = $ping['message'];
+    }
+    header('Location: /admin/settings.php#seventh-tradehub');
+    exit;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $assetDir = __DIR__ . '/../asset/';
     $updatedKeys = [];
@@ -198,17 +241,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         ],
     ];
 
+    $brandHandled = [];
     foreach ($brandAssets as $field => $cfg) {
         $upload = $_FILES[$field . '_upload'] ?? null;
         if ($upload && $upload['error'] === UPLOAD_ERR_OK) {
             $result = storeBrandUpload($upload, $cfg['setting'], $cfg['prefix'], $cfg['extensions'], $cfg['maxSize'], $assetDir);
             if ($result['ok']) {
+                $brandHandled[$cfg['setting']] = true;
                 $updatedKeys[] = $cfg['setting'];
                 $success = trim($success . ' ' . $cfg['label'] . ' uploaded successfully!');
             } else {
                 $error = trim($error . ' Invalid ' . strtolower($cfg['label']) . ' (' . $result['message'] . '). Please upload ' . $cfg['help'] . '.');
                 writeAppLog('settings', $cfg['label'] . ' upload rejected', ['reason' => $result['message']], 'WARN');
             }
+        } elseif (!empty($_POST['remove_' . $field])) {
+            $brandHandled[$cfg['setting']] = true;
+            deleteUploadedBrandFile(getSetting($cfg['setting'], ''), $cfg['prefix'], $assetDir);
+            updateSetting($cfg['setting'], '');
+            $updatedKeys[] = $cfg['setting'];
+            $success = trim($success . ' ' . $cfg['label'] . ' removed.');
         } elseif ($upload && $upload['error'] !== UPLOAD_ERR_NO_FILE) {
             $reason = in_array($upload['error'], [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true) ? 'file is too large for the server' : 'upload failed';
             $error = trim($error . ' ' . $cfg['label'] . ' was not uploaded (' . $reason . ').');
@@ -233,6 +284,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             continue;
         }
         $settingKey = substr($key, strlen('setting_'));
+        if (strpos($settingKey, 'seventh_tradehub_') === 0) {
+            continue;
+        }
 
         // Blank SMTP password / gateway secret = keep existing
         if (in_array($settingKey, ['smtp_password', 'wp_gateway_client_secret'], true) && trim((string) $value) === '') {
@@ -241,6 +295,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if (in_array($settingKey, ['wp_gateway_enabled', 'wp_gateway_fallback', 'wp_gateway_fallback_after_failure'], true)) {
             $cleanValue = ((string) $value === '1') ? '1' : '0';
+        } elseif ($settingKey === 'company_logo' || $settingKey === 'site_favicon') {
+            if (!empty($brandHandled[$settingKey])) {
+                continue;
+            }
+            $cleanValue = trim(str_replace('\\', '/', (string) $value));
+            if ($cleanValue === '') {
+                continue;
+            }
+            $allowedExtensions = $settingKey === 'company_logo'
+                ? ['png', 'jpg', 'jpeg', 'gif', 'webp']
+                : ['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico'];
+            $label = $settingKey === 'company_logo' ? 'Logo link' : 'Favicon link';
+            if (preg_match('#^https?://#i', $cleanValue)) {
+                $cleanValue = remoteImageUrl($cleanValue, $allowedExtensions);
+                if ($cleanValue === '') {
+                    $error = trim($error . ' ' . $label . ' must be a direct image link ending in .png, .jpg, .gif, or .webp.');
+                    continue;
+                }
+            } else {
+                $cleanValue = '/' . ltrim($cleanValue, '/');
+                $extension = strtolower(pathinfo($cleanValue, PATHINFO_EXTENSION));
+                if (strpos($cleanValue, '/asset/') !== 0 || strpos($cleanValue, '..') !== false || !in_array($extension, $allowedExtensions, true)) {
+                    $error = trim($error . ' ' . $label . ' must be a direct image link, or a file inside /asset/.');
+                    continue;
+                }
+                if (!is_file(__DIR__ . '/..' . $cleanValue)) {
+                    $error = trim($error . ' ' . $label . ' was not found. Upload the file into the asset folder first.');
+                    continue;
+                }
+            }
         } elseif (in_array($settingKey, $rawSecretKeys, true)) {
             $cleanValue = trim((string) $value);
             if ($settingKey === 'smtp_encryption') {
@@ -367,7 +451,7 @@ $ledgerLabels = [
 <?php echo renderMailGatewayBanners(); ?>
 
 <div class="bg-white dark:bg-surface-dark rounded-lg shadow p-6">
-    <form method="POST" action="" enctype="multipart/form-data">
+    <form method="POST" action="" id="settings-form">
         <?php echo csrfField(); ?>
         <div class="space-y-6">
             <!-- Company Logo Upload -->
@@ -376,15 +460,24 @@ $ledgerLabels = [
                     Company Logo
                 </label>
                 <div class="mb-2">
-                    <?php 
-                    $currentLogo = getSetting('company_logo', '/asset/logo1.png');
-                    if ($currentLogo): ?>
-                        <img src="<?php echo htmlspecialchars($currentLogo); ?>" alt="Current Logo" class="h-12 w-auto mb-2 border border-gray-300 dark:border-gray-600 rounded p-1">
-                    <?php endif; ?>
+                    <?php $currentLogo = getLogo(); ?>
+                    <img src="<?php echo htmlspecialchars($currentLogo); ?>" alt="Current Logo" class="h-12 w-auto mb-2 border border-gray-300 dark:border-gray-600 rounded p-1">
                 </div>
                 <input type="file" id="logo_upload" name="logo_upload" accept="image/png,image/jpeg,image/gif,image/webp"
                        class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-background-dark text-gray-800 dark:text-white focus:ring-2 focus:ring-primary">
                 <p class="mt-1 text-xs text-gray-500">Upload PNG, JPG, GIF, or WEBP (max 5MB)</p>
+                <label for="company_logo_path" class="block text-sm font-bold text-gray-700 dark:text-gray-300 mt-3 mb-2">Or paste a logo link</label>
+                <input type="text" id="company_logo_path" name="setting_company_logo"
+                       value="<?php echo htmlspecialchars(getSetting('company_logo', '')); ?>"
+                       placeholder="https://example.com/logo.png"
+                       class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-background-dark text-gray-800 dark:text-white focus:ring-2 focus:ring-primary">
+                <p class="mt-1 text-xs text-gray-500">Paste a direct image link from another site, such as https://example.com/logo.png. A file in this site's asset folder also works, such as /asset/logo.png. The link must end in .png, .jpg, .gif, or .webp. Use this when image uploads are blocked by the host.</p>
+                <?php if (trim((string) getSetting('company_logo', '')) !== ''): ?>
+                    <label class="mt-2 inline-flex items-center text-sm text-gray-700 dark:text-gray-300">
+                        <input type="checkbox" name="remove_logo" value="1" class="mr-2 rounded border-gray-300 text-primary focus:ring-primary">
+                        Remove current logo
+                    </label>
+                <?php endif; ?>
             </div>
 
             <!-- Email Logo Link -->
@@ -409,15 +502,24 @@ $ledgerLabels = [
                     Site Favicon
                 </label>
                 <div class="mb-2">
-                    <?php 
-                    $currentFavicon = getSetting('site_favicon', '/asset/logo1.png');
-                    if ($currentFavicon): ?>
-                        <img src="<?php echo htmlspecialchars($currentFavicon); ?>" alt="Current Favicon" class="h-8 w-8 mb-2 border border-gray-300 dark:border-gray-600 rounded p-1">
-                    <?php endif; ?>
+                    <?php $currentFavicon = getFavicon(); ?>
+                    <img src="<?php echo htmlspecialchars($currentFavicon); ?>" alt="Current Favicon" class="h-8 w-8 mb-2 border border-gray-300 dark:border-gray-600 rounded p-1">
                 </div>
                 <input type="file" id="favicon_upload" name="favicon_upload" accept="image/png,image/jpeg,image/gif,image/webp,image/x-icon,image/vnd.microsoft.icon"
                        class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-background-dark text-gray-800 dark:text-white focus:ring-2 focus:ring-primary">
                 <p class="mt-1 text-xs text-gray-500">Upload PNG, JPG, GIF, WEBP, or ICO (max 2MB)</p>
+                <label for="favicon_path" class="block text-sm font-bold text-gray-700 dark:text-gray-300 mt-3 mb-2">Or paste a favicon link</label>
+                <input type="text" id="favicon_path" name="setting_site_favicon"
+                       value="<?php echo htmlspecialchars(getSetting('site_favicon', '')); ?>"
+                       placeholder="https://example.com/favicon.png"
+                       class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-background-dark text-gray-800 dark:text-white focus:ring-2 focus:ring-primary">
+                <p class="mt-1 text-xs text-gray-500">A direct image link, or a file in this site's asset folder such as /asset/favicon.png.</p>
+                <?php if (trim((string) getSetting('site_favicon', '')) !== ''): ?>
+                    <label class="mt-2 inline-flex items-center text-sm text-gray-700 dark:text-gray-300">
+                        <input type="checkbox" name="remove_favicon" value="1" class="mr-2 rounded border-gray-300 text-primary focus:ring-primary">
+                        Remove current favicon
+                    </label>
+                <?php endif; ?>
             </div>
             
             <div class="border-t border-gray-300 dark:border-gray-600 pt-6">
@@ -880,6 +982,135 @@ $ledgerLabels = [
     <?php endif; ?>
 </div>
 
+<?php if (isSuperAdmin()):
+    $hubRow = seventhTradeHubGetIntegration() ?: [];
+    $hubOperational = seventhTradeHubIntegrationIsOperational($hubRow);
+    $hubSubscription = !empty($hubRow['integration_id']) ? seventhTradeHubGetSubscription(trim((string) $hubRow['integration_id'])) : null;
+    $hubShutdown = seventhTradeHubIsOwnedSiteShutdown();
+    $hubLogs = seventhTradeHubRecentLogs(15);
+    $siteBase = ((!empty($isHttps)) ? 'https' : 'http') . '://' . ($_SERVER['HTTP_HOST'] ?? 'your-domain.com');
+    $hubInput = 'w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-background-dark text-gray-800 dark:text-white focus:ring-2 focus:ring-primary';
+?>
+<div id="seventh-tradehub" class="bg-white dark:bg-surface-dark rounded-lg shadow p-6 mt-8">
+    <h3 class="text-lg font-bold text-gray-800 dark:text-white mb-1">7th Trade Hub</h3>
+    <p class="text-sm text-gray-600 dark:text-gray-400 mb-4">
+        Connects this website to its 7th Trade Hub subscription. When Hub shuts the site down or the subscription expires,
+        visitors see "Session expired" and regular admins see a renewal notice. Super administrators keep access.
+        If Hub cannot be reached, the site stays as it was. Only super administrators see this card.
+    </p>
+
+    <div class="grid gap-3 md:grid-cols-4 mb-6 text-sm">
+        <div class="rounded border border-gray-200 dark:border-gray-700 p-3">
+            <div class="text-xs uppercase text-gray-500">Integration</div>
+            <div class="font-bold <?php echo $hubOperational ? 'text-green-700' : 'text-gray-600'; ?>"><?php echo $hubOperational ? 'Enabled' : (!empty($hubRow['enabled']) ? 'Incomplete' : 'Disabled'); ?></div>
+        </div>
+        <div class="rounded border border-gray-200 dark:border-gray-700 p-3">
+            <div class="text-xs uppercase text-gray-500">Subscription</div>
+            <div class="font-bold text-gray-800 dark:text-gray-100"><?php echo htmlspecialchars($hubSubscription['status'] ?? 'Not synced yet'); ?></div>
+        </div>
+        <div class="rounded border border-gray-200 dark:border-gray-700 p-3">
+            <div class="text-xs uppercase text-gray-500">Expires (UTC)</div>
+            <div class="font-bold text-gray-800 dark:text-gray-100"><?php echo htmlspecialchars($hubSubscription['expires_at'] ?? '—'); ?></div>
+            <div class="text-xs text-gray-500">Last sync: <?php echo htmlspecialchars($hubSubscription['last_sync_at'] ?? 'never'); ?></div>
+        </div>
+        <div class="rounded border p-3 <?php echo $hubShutdown ? 'border-red-300 bg-red-50' : 'border-gray-200 dark:border-gray-700'; ?>">
+            <div class="text-xs uppercase text-gray-500">Site</div>
+            <div class="font-bold <?php echo $hubShutdown ? 'text-red-700' : 'text-green-700'; ?>"><?php echo $hubShutdown ? 'Offline' : 'Online'; ?></div>
+        </div>
+    </div>
+
+    <div class="mb-6 rounded bg-gray-50 dark:bg-gray-800 p-4 text-xs text-gray-700 dark:text-gray-300 space-y-1">
+        <div class="font-bold text-sm mb-1">Site URL to enter on 7th Trade Hub</div>
+        <div><code><?php echo htmlspecialchars($siteBase); ?></code></div>
+        <div class="text-gray-500">Hub calls <code>/api/7th-tradehub/v1/health</code>, <code>/api/7th-tradehub/v1/subscription/sync</code> and opens <code>/auth/7th-tradehub/demo/consume</code> for Auto Login.</div>
+    </div>
+
+    <form method="POST" action="/admin/settings.php" class="grid gap-4 md:grid-cols-2" autocomplete="off">
+        <?php echo csrfField(); ?>
+        <input type="hidden" name="hub_action" value="save">
+        <div>
+            <label class="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-2" for="hub_integration_id">Integration ID</label>
+            <input type="text" id="hub_integration_id" name="hub_integration_id" value="<?php echo htmlspecialchars((string) ($hubRow['integration_id'] ?? '')); ?>" class="<?php echo $hubInput; ?>">
+        </div>
+        <div>
+            <label class="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-2" for="hub_client_id">Client ID</label>
+            <input type="text" id="hub_client_id" name="hub_client_id" value="<?php echo htmlspecialchars((string) ($hubRow['client_id'] ?? '')); ?>" class="<?php echo $hubInput; ?>">
+        </div>
+        <div>
+            <label class="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-2" for="hub_client_secret">Client Secret</label>
+            <input type="password" id="hub_client_secret" name="hub_client_secret" value="" autocomplete="new-password"
+                   placeholder="<?php echo !empty($hubRow['client_secret_enc']) ? 'Saved — leave blank to keep' : 'Paste from 7th Trade Hub'; ?>" class="<?php echo $hubInput; ?>">
+        </div>
+        <div>
+            <label class="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-2" for="hub_webhook_secret">Webhook Secret</label>
+            <input type="password" id="hub_webhook_secret" name="hub_webhook_secret" value="" autocomplete="new-password"
+                   placeholder="<?php echo !empty($hubRow['webhook_secret_enc']) ? 'Saved — leave blank to keep' : 'Paste from 7th Trade Hub'; ?>" class="<?php echo $hubInput; ?>">
+        </div>
+        <div>
+            <label class="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-2" for="hub_expected_admin_email">Hub admin email</label>
+            <input type="email" id="hub_expected_admin_email" name="hub_expected_admin_email" value="<?php echo htmlspecialchars((string) ($hubRow['expected_admin_email'] ?? '')); ?>" class="<?php echo $hubInput; ?>">
+            <p class="mt-1 text-xs text-gray-500">The regular admin Hub Auto Login signs in. Must match a regular admin on the Admins page.</p>
+        </div>
+        <div>
+            <label class="block text-sm font-bold text-gray-700 dark:text-gray-300 mb-2" for="hub_url">Hub URL</label>
+            <input type="url" id="hub_url" name="hub_url" value="<?php echo htmlspecialchars(seventhTradeHubHubUrl()); ?>" class="<?php echo $hubInput; ?>">
+        </div>
+        <div class="md:col-span-2">
+            <label class="inline-flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                <input type="checkbox" name="hub_enabled" value="1" <?php echo !empty($hubRow['enabled']) ? 'checked' : ''; ?>>
+                Enable 7th Trade Hub integration
+            </label>
+        </div>
+        <div class="md:col-span-2 flex flex-wrap gap-3">
+            <button type="submit" class="bg-primary hover:bg-primary-dark text-white font-bold py-3 px-8 rounded uppercase tracking-wide transition-colors">Save Hub settings</button>
+        </div>
+    </form>
+
+    <div class="mt-4 flex flex-wrap gap-3">
+        <form method="POST" action="/admin/settings.php">
+            <?php echo csrfField(); ?>
+            <input type="hidden" name="hub_action" value="pull">
+            <button type="submit" class="px-4 py-2 rounded border border-gray-300 dark:border-gray-600 text-sm text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800">Pull subscription from Hub</button>
+        </form>
+        <form method="POST" action="/admin/settings.php">
+            <?php echo csrfField(); ?>
+            <input type="hidden" name="hub_action" value="ping">
+            <button type="submit" class="px-4 py-2 rounded border border-gray-300 dark:border-gray-600 text-sm text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800">Send webhook ping</button>
+        </form>
+    </div>
+
+    <h4 class="text-sm font-bold text-gray-800 dark:text-white mt-6 mb-2">Recent activity</h4>
+    <?php if (empty($hubLogs)): ?>
+        <p class="text-sm text-gray-500">Nothing yet.</p>
+    <?php else: ?>
+        <div class="overflow-x-auto">
+            <table class="min-w-full text-xs">
+                <thead>
+                    <tr class="text-left text-gray-600 dark:text-gray-300 border-b border-gray-200 dark:border-gray-700">
+                        <th class="py-2 pr-4">When (UTC)</th>
+                        <th class="py-2 pr-4">Direction</th>
+                        <th class="py-2 pr-4">Action</th>
+                        <th class="py-2 pr-4">Result</th>
+                        <th class="py-2">Message</th>
+                    </tr>
+                </thead>
+                <tbody>
+                <?php foreach ($hubLogs as $log): ?>
+                    <tr class="border-b border-gray-100 dark:border-gray-800 align-top">
+                        <td class="py-1 pr-4 whitespace-nowrap text-gray-600"><?php echo htmlspecialchars((string) $log['created_at']); ?></td>
+                        <td class="py-1 pr-4 whitespace-nowrap"><?php echo htmlspecialchars(str_replace('_', ' ', (string) $log['direction'])); ?></td>
+                        <td class="py-1 pr-4 whitespace-nowrap"><?php echo htmlspecialchars(str_replace('_', ' ', (string) $log['action'])); ?></td>
+                        <td class="py-1 pr-4 whitespace-nowrap <?php echo !empty($log['ok']) ? 'text-green-700' : 'text-red-700'; ?>"><?php echo !empty($log['ok']) ? 'OK' : 'Failed'; ?><?php echo $log['http_status'] ? ' (' . (int) $log['http_status'] . ')' : ''; ?></td>
+                        <td class="py-1 text-gray-700 dark:text-gray-300"><?php echo htmlspecialchars((string) $log['message']); ?></td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+    <?php endif; ?>
+</div>
+<?php endif; ?>
+
 <script>
 const csrfToken = (document.querySelector('meta[name="csrf-token"]') || {}).content
     || (document.querySelector('input[name="csrf_token"]') || {}).value
@@ -888,6 +1119,27 @@ const csrfToken = (document.querySelector('meta[name="csrf-token"]') || {}).cont
 function escapeHtml(value) {
     return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+
+// A file upload is only sent when a file was chosen. An always-on upload
+// form is rejected by the host before PHP runs (403 Forbidden, openresty).
+(function() {
+    const form = document.getElementById('settings-form');
+    if (!form) return;
+    form.addEventListener('submit', function() {
+        const files = form.querySelectorAll('input[type="file"]');
+        let hasFile = false;
+        files.forEach(function(input) {
+            if (input.files && input.files.length) {
+                hasFile = true;
+            } else {
+                input.disabled = true;
+            }
+        });
+        if (hasFile) {
+            form.enctype = 'multipart/form-data';
+        }
+    });
+})();
 
 // Sync color picker and text input
 (function() {
@@ -1106,7 +1358,8 @@ function escapeHtml(value) {
         const timeoutId = setTimeout(() => controller.abort(), 60000);
 
         try {
-            const formData = new FormData();
+            // URL-encoded, not FormData: multipart posts are rejected by some hosts.
+            const formData = new URLSearchParams();
             formData.append('action', 'send_test_email');
             formData.append('email', email);
             formData.append('csrf_token', csrfToken);

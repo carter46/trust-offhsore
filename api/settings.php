@@ -8,33 +8,78 @@ header('Content-Type: application/json');
 require_once __DIR__ . '/../config.php';
 require_once __DIR__ . '/../includes/functions.php';
 
+/** Keys anyone may read (browser maps, branding, public contact details). */
+const SETTINGS_API_PUBLIC_KEYS = [
+    'google_maps_api_key',
+    'company_name',
+    'company_tagline',
+    'primary_color',
+    'secondary_color',
+    'contact_email',
+    'contact_phone',
+    'contact_address',
+];
+
+function settingsApiIsSecretKey(string $key): bool
+{
+    $k = strtolower($key);
+    foreach (['password', 'secret', 'token', 'smtp_', 'seventh_tradehub_', 'wp_gateway_'] as $needle) {
+        if (strpos($k, $needle) !== false) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function settingsApiMayRead(string $key): bool
+{
+    if (settingsApiIsSecretKey($key)) {
+        return false;
+    }
+    if (in_array($key, SETTINGS_API_PUBLIC_KEYS, true)) {
+        return true;
+    }
+    return isAdminLoggedIn();
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'GET') {
-    // Get all settings or specific setting
-    $key = isset($_GET['key']) ? $_GET['key'] : null;
-    
-    if ($key) {
-        $value = getSetting($key);
+    $key = isset($_GET['key']) ? (string) $_GET['key'] : null;
+
+    if ($key !== null && $key !== '') {
+        if (!settingsApiMayRead($key)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'error' => 'Forbidden']);
+            exit;
+        }
         echo json_encode([
             'success' => true,
             'key' => $key,
-            'value' => $value
+            'value' => getSetting($key),
         ]);
     } else {
-        // Get all settings
+        if (!isAdminLoggedIn()) {
+            http_response_code(401);
+            echo json_encode(['success' => false, 'error' => 'Unauthorized']);
+            exit;
+        }
+
         $stmt = $conn->prepare("SELECT setting_key, setting_value FROM settings");
         $stmt->execute();
         $result = $stmt->get_result();
-        
+
         $settings = [];
         while ($row = $result->fetch_assoc()) {
+            if (settingsApiIsSecretKey((string) $row['setting_key'])) {
+                continue;
+            }
             $settings[$row['setting_key']] = $row['setting_value'];
         }
-        
+
         $stmt->close();
-        
+
         echo json_encode([
             'success' => true,
-            'settings' => $settings
+            'settings' => $settings,
         ]);
     }
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -55,6 +100,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
     
     $key = sanitizeInput($input['key']);
     $value = sanitizeInput($input['value']);
+
+    if (stripos((string) $key, 'seventh_tradehub_') === 0) {
+        http_response_code(403);
+        echo json_encode(['error' => 'Use the 7th Trade Hub card in Settings']);
+        exit;
+    }
     
     if (updateSetting($key, $value)) {
         echo json_encode([
@@ -69,4 +120,3 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
     http_response_code(405);
     echo json_encode(['error' => 'Method not allowed']);
 }
-

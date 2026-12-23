@@ -278,7 +278,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </div>
 <?php endif; ?>
 
-<form method="POST" action="" enctype="multipart/form-data" class="space-y-8">
+<form method="POST" action="" id="edit-page-form" class="space-y-8">
     <?php if ($pageType === 'homepage'): ?>
     <!-- Homepage Editor -->
     <!-- Hero Section -->
@@ -880,6 +880,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         </button>
     </div>
 </form>
+
+<script>
+// A file upload is only sent when a file was chosen. An always-on upload
+// form is rejected by the host before PHP runs (403 Forbidden, openresty).
+(function() {
+    const form = document.getElementById('edit-page-form');
+    if (!form) return;
+    form.addEventListener('submit', function() {
+        const files = form.querySelectorAll('input[type="file"]');
+        let hasFile = false;
+        files.forEach(function(input) {
+            if (input.files && input.files.length) {
+                hasFile = true;
+            } else {
+                input.disabled = true;
+            }
+        });
+        if (hasFile) {
+            form.enctype = 'multipart/form-data';
+        }
+    });
+})();
+</script>
 
 <?php include __DIR__ . '/includes/admin-footer.php'; ?>
 

@@ -234,17 +234,64 @@ function navLinkClass($href, $currentPage, $cleanUri, $cleanScript, $homepageNav
 }
 
 /**
- * Get logo path based on background type
+ * Resolve an uploaded asset path, returning '' when unset, outside /asset/, or missing on disk.
+ */
+function resolveUploadedAsset($settingKey) {
+    $path = trim((string) getSetting($settingKey, ''));
+    if ($path === '' || strpos($path, '/asset/') !== 0 || strpos($path, '..') !== false) {
+        return '';
+    }
+    $fullPath = __DIR__ . '/..' . $path;
+    return is_file($fullPath) ? $path : '';
+}
+
+/**
+ * A direct http(s) image link, or '' when the value is not one.
+ */
+function remoteImageUrl($url, array $extensions) {
+    $url = trim((string) $url);
+    if ($url === '' || filter_var($url, FILTER_VALIDATE_URL) === false) {
+        return '';
+    }
+    $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+    if (!in_array($scheme, ['http', 'https'], true)) {
+        return '';
+    }
+    $path = (string) parse_url($url, PHP_URL_PATH);
+    $extension = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+    return in_array($extension, $extensions, true) ? $url : '';
+}
+
+/**
+ * Stored brand image: a local /asset/ file, or a direct image link from another site.
+ */
+function resolveBrandImage($settingKey, array $extensions) {
+    $value = trim((string) getSetting($settingKey, ''));
+    if (preg_match('#^https?://#i', $value)) {
+        return remoteImageUrl($value, $extensions);
+    }
+    return resolveUploadedAsset($settingKey);
+}
+
+/**
+ * Logo for the given background: uploaded file or pasted link, else the bundled default.
  * @param string $backgroundType 'dark' for dark backgrounds, 'light' for light backgrounds
- * @return string Logo path
  */
 function getLogo($backgroundType = 'light') {
-    $customLogo = getSetting('company_logo', '');
-    if (!empty(trim($customLogo))) {
+    $customLogo = resolveBrandImage('company_logo', ['png', 'jpg', 'jpeg', 'gif', 'webp']);
+    if ($customLogo !== '') {
         return $customLogo;
     }
-    // Fallback when no logo uploaded in admin
+    // Fallback when no logo uploaded or linked in admin
     return $backgroundType === 'dark' ? '/asset/logo2.png' : '/asset/logo1.png';
+}
+
+/**
+ * Admin-uploaded favicon, or a favicon link from another site.
+ */
+function getFavicon() {
+    $favicon = resolveBrandImage('site_favicon', ['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico']);
+    return $favicon !== '' ? $favicon : '/asset/logo1.png';
 }
 
 /**
@@ -252,6 +299,9 @@ function getLogo($backgroundType = 'light') {
  */
 function getPrintableLogoSrc($backgroundType = 'light') {
     $path = getLogo($backgroundType);
+    if (preg_match('#^https?://#i', (string) $path)) {
+        return $path;
+    }
     $path = '/' . ltrim(str_replace('\\', '/', (string) $path), '/');
     $localPath = dirname(__DIR__) . $path;
 
@@ -486,6 +536,55 @@ function adminPasswordResetEnabled() {
 function requireAdminLogin() {
     if (!isAdminLoggedIn()) {
         header('Location: /admin/login.php');
+        exit;
+    }
+}
+
+/**
+ * Super admins keep access while 7th Trade Hub has the site offline and manage other admins.
+ * Re-read from the database once per request so a revoked flag applies immediately.
+ */
+function isSuperAdmin() {
+    static $cache = [];
+    global $conn;
+
+    if (!isAdminLoggedIn()) {
+        return false;
+    }
+    $adminId = (int) ($_SESSION['admin_user_id'] ?? 0);
+    if ($adminId <= 0) {
+        return false;
+    }
+    if (array_key_exists($adminId, $cache)) {
+        return $cache[$adminId];
+    }
+
+    $isSuper = false;
+    if ($conn instanceof mysqli) {
+        if (function_exists('seventhTradeHubEnsureSchema')) {
+            seventhTradeHubEnsureSchema();
+        }
+        $stmt = $conn->prepare('SELECT is_super_admin FROM admin_users WHERE id = ?');
+        if ($stmt) {
+            $stmt->bind_param('i', $adminId);
+            if ($stmt->execute()) {
+                $row = $stmt->get_result()->fetch_assoc();
+                $isSuper = !empty($row['is_super_admin']);
+            }
+            $stmt->close();
+        }
+    }
+
+    $_SESSION['admin_is_super'] = $isSuper;
+    $cache[$adminId] = $isSuper;
+    return $isSuper;
+}
+
+function requireSuperAdmin() {
+    requireAdminLogin();
+    if (!isSuperAdmin()) {
+        $_SESSION['flash_error'] = 'Only a super administrator can open that page.';
+        header('Location: /admin/dashboard.php');
         exit;
     }
 }
@@ -1799,3 +1898,5 @@ function buildTestEmail() {
 
     return [$subject, $body];
 }
+
+require_once __DIR__ . '/hub-gate.php';

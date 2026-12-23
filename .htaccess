@@ -1,6 +1,11 @@
 # Enable Rewrite Engine
 RewriteEngine On
 
+# 7th Trade Hub protocol endpoints (exact paths; Hub does not follow redirects)
+RewriteRule ^api/7th-tradehub/v1/health/?$ api/7th-tradehub/v1/health.php [L]
+RewriteRule ^api/7th-tradehub/v1/subscription/sync/?$ api/7th-tradehub/v1/subscription/sync.php [L]
+RewriteRule ^auth/7th-tradehub/demo/consume/?$ auth/7th-tradehub/demo/consume.php [L,QSA]
+
 # Redirect .php to clean URL (301 permanent redirect) - MUST BE FIRST
 # Only redirect direct browser requests to .php files
 RewriteCond %{THE_REQUEST} \s/+([^.\s?]*?)\.php(\?[^\s]*)?\s [NC]

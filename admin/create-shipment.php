@@ -145,7 +145,7 @@ include __DIR__ . '/includes/admin-header.php';
     // Name, email, phone, zip keep normal browser autofill.
     $lockAf = 'autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other"';
     ?>
-    <form method="POST" action="" id="create-shipment-form" enctype="multipart/form-data" autocomplete="on">
+    <form method="POST" action="" id="create-shipment-form" autocomplete="on">
         <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
             <!-- Sender Information -->
             <div class="md:col-span-2">
@@ -861,6 +861,14 @@ document.addEventListener('DOMContentLoaded', function () {
     const submitButton = form && form.querySelector('button[type="submit"]');
     if (form && submitButton) {
         form.addEventListener('submit', function () {
+            // Only send a file upload when a photo was chosen. An always-on
+            // upload form is rejected by the host (403 Forbidden, openresty).
+            const itemImage = document.getElementById('item_image');
+            if (itemImage && itemImage.files && itemImage.files.length) {
+                form.enctype = 'multipart/form-data';
+            } else if (itemImage) {
+                itemImage.disabled = true;
+            }
             calculateTotalCost();
             const totalCostField = document.getElementById('total_cost');
             if (totalCostField) {

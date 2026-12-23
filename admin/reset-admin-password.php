@@ -56,6 +56,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($update->execute()) {
                     $success = true;
                     writeAppLog('settings', 'Admin password reset through the reset page', ['admin_id' => $adminId, 'username' => $admin['username']], 'WARN');
+                    seventhTradeHubMaybeSyncOwnedAdminCredentials($adminId, '', '', $password);
                 } else {
                     $error = 'Could not save the new password. Database error.';
                 }

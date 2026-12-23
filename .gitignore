@@ -4,3 +4,5 @@ logs/*
 debug.log
 error.log
 database/u502532383_*.sql
+database/if0_*.sql
+trust-offhsore.zip

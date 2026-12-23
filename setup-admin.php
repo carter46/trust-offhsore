@@ -75,6 +75,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $setupAllowed) {
                 $adminCount++;
                 if ($firstInstall) {
                     $firstInstall = false;
+                    if (function_exists('seventhTradeHubEnsureSchema') && seventhTradeHubEnsureSchema()) {
+                        seventhTradeHubEnsureOneSuperAdmin($conn);
+                    }
                 }
             } else {
                 $error = 'Could not create admin account. Database error.';
